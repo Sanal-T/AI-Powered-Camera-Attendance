@@ -239,7 +239,7 @@ const io = socketIo(server, {
   }
 });
 
-const PORT = process.env.PORT || 3000;
+const PORT = 3000;
 
 // Middleware
 app.use(express.json({ limit: '50mb' }));
@@ -306,6 +306,7 @@ function requireAdminAuth(req, res, next) {
     reqPath.startsWith('/api/checkin') ||
     reqPath.startsWith('/api/employee') ||
     reqPath.startsWith('/uploads') ||
+    reqPath.startsWith('/api/cctv') ||
     reqPath === '/api/face/cctv-event' ||
     reqPath.startsWith('/api/debug')
   ) {
@@ -2408,6 +2409,36 @@ app.get('/api/face/health', async (req, res) => {
   }
 });
 
+// Proxy CCTV stream to Python service
+app.get('/api/cctv/stream/:id', (req, res) => {
+  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/stream/${req.params.id}`;
+  const client = targetUrl.startsWith('https') ? require('https') : require('http');
+  client.get(targetUrl, (streamRes) => {
+    res.writeHead(streamRes.statusCode, streamRes.headers);
+    streamRes.pipe(res);
+  }).on('error', (err) => {
+    console.error('[CCTV Proxy] Stream error:', err.message);
+    res.status(503).send('Stream error');
+  });
+});
+
+// Proxy CCTV snapshot to Python service
+app.get('/api/cctv/snapshot/:id', async (req, res) => {
+  try {
+    const response = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/snapshot/${req.params.id}`);
+    if (response.ok) {
+      const buffer = await response.arrayBuffer();
+      res.setHeader('Content-Type', response.headers.get('content-type') || 'image/jpeg');
+      res.send(Buffer.from(buffer));
+    } else {
+      res.status(response.status).send('Snapshot unavailable');
+    }
+  } catch (err) {
+    console.error('[CCTV Proxy] Snapshot error:', err.message);
+    res.status(503).send('Snapshot error');
+  }
+});
+
 // Resolve face ID (folder name) to employee database record
 function resolveEmployeeFromFaceId(faceId, employees) {
   if (!faceId || !employees) return null;
@@ -3518,14 +3549,14 @@ app.post('/api/face/cctv-event', async (req, res) => {
       }
     }
 
-    // Deduplication check: prevent duplicate logs for the same employee, event type within 2 minutes
+    // Deduplication check: prevent duplicate logs for the same employee, event type within 3 seconds
     const existingEvent = (db.cameraEvents || []).find(e => {
       if (e.employeeId !== employee.id || e.eventType !== resolvedEventType) return false;
       const diffMs = Math.abs(now.getTime() - new Date(e.timestamp).getTime());
-      return diffMs < 120000; // 2 minutes window
+      return diffMs < 3000; // 3 seconds window
     });
     if (existingEvent) {
-      console.log(`[CCTV Event] Ignoring duplicate event for ${employee.name} (${resolvedEventType}) within 2 minutes.`);
+      console.log(`[CCTV Event] Ignoring duplicate event for ${employee.name} (${resolvedEventType}) within 3 seconds.`);
       return res.json({ success: true, status: 'ignored_duplicate', cameraEvent: existingEvent });
     }
 
@@ -6757,5 +6788,54 @@ server.listen(PORT, () => {
     }
   }, 15 * 1000); // every 15 seconds
   // ───────────────────────────────────────────────────────────────────────────
+
+  // ── 40-Day Media Retention Auto-Cleanup ──────────────────────────────────────
+  function cleanupOldMedia(maxAgeDays = 40) {
+    try {
+      const cutoffMs = Date.now() - (maxAgeDays * 24 * 60 * 60 * 1000);
+      const targetDirs = [
+        path.join(__dirname, 'public', 'uploads', 'camera_videos'),
+        path.join(__dirname, 'public', 'uploads', 'camera'),
+        path.join(__dirname, 'public', 'uploads', 'selfies')
+      ];
+
+      let deletedCount = 0;
+      let deletedBytes = 0;
+
+      for (const dirPath of targetDirs) {
+        if (!fs.existsSync(dirPath)) continue;
+        try {
+          const files = fs.readdirSync(dirPath);
+          for (const file of files) {
+            const filePath = path.join(dirPath, file);
+            try {
+              const stats = fs.statSync(filePath);
+              if (stats.isFile() && stats.mtimeMs < cutoffMs) {
+                deletedBytes += stats.size;
+                fs.unlinkSync(filePath);
+                deletedCount++;
+              }
+            } catch (e) {}
+          }
+        } catch (e) {
+          console.error(`[Media Cleanup] Error scanning ${dirPath}:`, e.message);
+        }
+      }
+
+      if (deletedCount > 0) {
+        const deletedMB = (deletedBytes / (1024 * 1024)).toFixed(2);
+        console.log(`[Media Cleanup] Purged ${deletedCount} files older than ${maxAgeDays} days (${deletedMB} MB reclaimed).`);
+      } else {
+        console.log(`[Media Cleanup] Check complete: No files older than ${maxAgeDays} days found.`);
+      }
+    } catch (err) {
+      console.error("[Media Cleanup] Scheduled cleanup error:", err.message);
+    }
+  }
+
+  // Run initial cleanup on startup, then sweep every 24 hours
+  cleanupOldMedia(40);
+  setInterval(() => cleanupOldMedia(40), 24 * 60 * 60 * 1000);
 });
+
 

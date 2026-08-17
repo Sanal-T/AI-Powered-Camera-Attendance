@@ -72,13 +72,14 @@ class FaceRecognitionModel:
         self.app = None
         self.embeddings_db = {}  # {employee_id: embedding_vector}
         self.lock = threading.Lock()
+        self.onnx_lock = threading.Lock()
         self.load_model()
     
     def load_model(self):
         """Load the InsightFace model with dual-resolution detectors.
 
-        self.app      → high-res 640×640 detector (training & static recognition)
-        self.fast_app → fast 320×320 detector (live CCTV hot loop — ~3× faster)
+        self.app      → high-resolution 640x640 detector (training & static recognition)
+        self.fast_app → fast 640x640 detector (live CCTV hot loop)
         """
         try:
             logger.info(f"Loading InsightFace model: {self.model_name} (dual-res)")
@@ -114,8 +115,9 @@ class FaceRecognitionModel:
         """
         try:
             dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-            self.app.get(dummy)
-            self.fast_app.get(dummy)
+            with self.onnx_lock:
+                self.app.get(dummy)
+                self.fast_app.get(dummy)
             logger.info("[Warm-up] Both detectors pre-JITted successfully (zero first-frame latency).")
         except Exception as e:
             logger.warning(f"[Warm-up] Warm-up failed (non-fatal): {e}")
@@ -144,7 +146,8 @@ class FaceRecognitionModel:
         enhanced = cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
         
         detector = getattr(self, 'fast_app', None) or self.app
-        faces = detector.get(enhanced)
+        with self.onnx_lock:
+            faces = detector.get(enhanced)
         
         # 3. Scale bounding boxes and landmarks back to original frame size (4K)
         scale_x = w / target_w
@@ -168,7 +171,7 @@ class FaceRecognitionModel:
     def detect_faces(self, frame: np.ndarray) -> Tuple[List[Face], np.ndarray]:
         """Run face detection ONLY (no recognition) using the fast detector.
         
-        This is extremely fast (~38ms on CPU) and does not hold any thread locks.
+        This is extremely fast and thread-safe.
         Resizes frame to 720p, applies CLAHE, and returns unscaled Face objects 
         with the CLAHE-enhanced frame.
         """
@@ -188,8 +191,9 @@ class FaceRecognitionModel:
         
         detector = getattr(self, 'fast_app', None) or self.app
         
-        # Call the underlying detection model directly to avoid running other modules
-        bboxes, kpss = detector.det_model.detect(enhanced, max_num=0, metric='default')
+        # Call the underlying detection model directly inside thread-safe lock
+        with self.onnx_lock:
+            bboxes, kpss = detector.det_model.detect(enhanced, max_num=0, metric='default')
         if bboxes is None or bboxes.shape[0] == 0:
             return [], enhanced
             
@@ -207,11 +211,12 @@ class FaceRecognitionModel:
     def extract_embedding_for_face(self, frame: np.ndarray, face: Face) -> Face:
         """Run recognition (embedding extraction) on a single pre-detected face.
         
-        Runs lock-free. Expects the frame coordinates to align with face.kps.
+        Thread-safe execution. Expects the frame coordinates to align with face.kps.
         """
         detector = getattr(self, 'fast_app', None) or self.app
         if 'recognition' in detector.models:
-            detector.models['recognition'].get(frame, face)
+            with self.onnx_lock:
+                detector.models['recognition'].get(frame, face)
         return face
 
     

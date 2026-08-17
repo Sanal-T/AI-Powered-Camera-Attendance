@@ -1,11 +1,11 @@
 $taskName = 'AttendanceServer'
-$batFile = 'D:\Whatsapp Attendance Tracking\run_server_loop.bat'
+$vbsFile = 'D:\Whatsapp Attendance Tracking\launch_hidden.vbs'
 
 # Remove old task if exists
 schtasks /Delete /TN $taskName /F 2>$null
 
-# Register new task: runs at logon, highest privileges, no time limit
-schtasks /Create /TN $taskName /TR ('cmd.exe /c "' + $batFile + '"') /SC ONLOGON /RL HIGHEST /F
+# Register new task: runs at logon, highest privileges, completely hidden background window
+schtasks /Create /TN $taskName /TR ('wscript.exe "' + $vbsFile + '"') /SC ONLOGON /RL HIGHEST /F
 
 Write-Host "Scheduled task '$taskName' registered."
 

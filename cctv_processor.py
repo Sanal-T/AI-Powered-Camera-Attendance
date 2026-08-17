@@ -33,6 +33,59 @@ active_cameras_lock = threading.Lock()
 pending_correlations = {}
 pending_correlations_lock = threading.Lock()
 
+# Asynchronous Background Video Encoding Worker Queue
+video_encode_queue = queue.Queue(maxsize=100)
+
+def _video_encode_worker():
+    while True:
+        try:
+            task = video_encode_queue.get()
+            if task is None:
+                break
+            frames_buffer, out_dir, emp_id, camera_name, callback = task
+            if len(frames_buffer) > 0:
+                try:
+                    os.makedirs(out_dir, exist_ok=True)
+                    h_f, w_f = frames_buffer[0].shape[:2]
+                    
+                    # Try WebM (VP80) first as it is 100% natively supported across all HTML5 browsers
+                    video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.webm"
+                    video_path = os.path.join(out_dir, video_filename)
+                    fourcc = cv2.VideoWriter_fourcc(*'VP80')
+                    out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
+                    
+                    if not out.isOpened():
+                        video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.mp4"
+                        video_path = os.path.join(out_dir, video_filename)
+                        fourcc = cv2.VideoWriter_fourcc(*'H264')
+                        out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
+                        
+                    if not out.isOpened():
+                        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                        out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
+                    
+                    if out.isOpened():
+                        for f in frames_buffer:
+                            out.write(f)
+                        out.release()
+                        video_url = f"/uploads/camera_videos/{video_filename}"
+                        logger.info(f"[{camera_name}] [Async VideoEncoder] Saved track video to {video_url}")
+                        callback(video_url)
+                    else:
+                        logger.error(f"[{camera_name}] [Async VideoEncoder] Failed to initialize VideoWriter.")
+                        callback("")
+                except Exception as vid_err:
+                    logger.error(f"[{camera_name}] [Async VideoEncoder] Error saving video: {vid_err}")
+                    callback("")
+            else:
+                callback("")
+            video_encode_queue.task_done()
+        except Exception as e:
+            logger.error(f"[Async VideoEncoder] Worker error: {e}")
+
+video_encoder_thread = threading.Thread(target=_video_encode_worker, daemon=True, name="video-encoder")
+video_encoder_thread.start()
+
 # ==========================================================================
 # GEOMETRY HELPERS FOR LINE CROSSING DETECTION
 # ==========================================================================
@@ -92,7 +145,7 @@ def crossing_direction(l1, l2, t_prev, t_curr):
 # ==========================================================================
 
 class CCTVStreamProcessor(threading.Thread):
-    def __init__(self, camera_id, name, source, site_name, event_type, threshold=0.38, node_server="http://localhost:3000", invert_direction=False):
+    def __init__(self, camera_id, name, source, site_name, event_type, threshold=0.38, node_server="http://localhost:3000", invert_direction=False, ignore_roi=None):
         super().__init__()
         self.camera_id = camera_id
         self.name = name
@@ -102,6 +155,26 @@ class CCTVStreamProcessor(threading.Thread):
         self.threshold = threshold
         self.node_server = node_server
         self.invert_direction = invert_direction
+        self.ignore_roi = ignore_roi or []
+        if not self.ignore_roi and 'gate 2 entry' in self.name.lower():
+            self.ignore_roi = [
+                [0.0, 0.0, 0.34, 1.0],
+                [0.66, 0.0, 1.0, 1.0]
+            ]
+        elif not self.ignore_roi and 'gate 2 exit' in self.name.lower():
+            self.ignore_roi = [
+                [0.0, 0.0, 0.31, 1.0],
+                [0.55, 0.0, 1.0, 0.80]
+            ]
+        elif not self.ignore_roi and 'gate 1 exit' in self.name.lower():
+            self.ignore_roi = [
+                [0.38, 0.0, 1.0, 1.0]
+            ]
+        elif not self.ignore_roi and 'gate 1 entry' in self.name.lower():
+            self.ignore_roi = [
+                [0.0, 0.0, 0.35, 1.0],
+                [0.56, 0.0, 1.0, 1.0]
+            ]
         
         self.running = False
         self.latest_frame = None
@@ -129,10 +202,10 @@ class CCTVStreamProcessor(threading.Thread):
         # Centroid tracker details (Multi-target face tracking)
         self.tracks = {}  # { track_id: { ... } }
         self.next_track_id = 0
-        self.max_disappeared_seconds = 5.0   # for RECOGNIZED tracks (longer for group scenarios)
-        self.max_disappeared_unknown = 3.0   # for UNRECOGNIZED tracks (was 2.0)
+        self.max_disappeared_seconds = 1.2   # 1.2s after leaving camera field, full movement is confirmed
+        self.max_disappeared_unknown = 1.5   # 1.5s for unrecognized targets
         self.cooldowns = {}  # { "employee_id_eventtype": timestamp }
-        self.cooldown_seconds = 10  # Reduced from 20s to 10s for rapid group entries
+        self.cooldown_seconds = 2  # Reduced to 2s for rapid group entries
         
         # Door opening/closing detection state
         self.door_baseline = None
@@ -203,10 +276,9 @@ class CCTVStreamProcessor(threading.Thread):
         self.grab_thread = threading.Thread(target=grab_loop, daemon=True)
         self.grab_thread.start()
 
-        # ── Model init (dedicated per camera thread for lock-free parallel execution) ──
-        from face_recognition_service import FaceRecognitionModel
-        self.model = FaceRecognitionModel(model_name='buffalo_l')
-        self.model.warm_up()
+        # ── Model init (shared singleton instance to eliminate thread oversubscription) ──
+        from face_recognition_service import initialize_model
+        self.model = initialize_model(model_name='buffalo_l')
         
         # Load initial embeddings
         embeddings_file = os.path.join(os.path.dirname(__file__), 'data', 'employee_embeddings.json')
@@ -286,6 +358,17 @@ class CCTVStreamProcessor(threading.Thread):
                         cy_scaled = int((y1_scaled + y2_scaled) / 2)
                         bbox_scaled = np.array([x1_scaled, y1_scaled, x2_scaled, y2_scaled], dtype=np.float32)
 
+                        # ── Exclusion Zone (ROI Masking) ──────────────────────────
+                        roi_ignored = False
+                        if self.ignore_roi:
+                            for box in self.ignore_roi:
+                                rx1, ry1, rx2, ry2 = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+                                if rx1 <= cx_scaled <= rx2 and ry1 <= cy_scaled <= ry2:
+                                    roi_ignored = True
+                                    break
+                        if roi_ignored:
+                            continue  # DISCARD COMPLETELY! Do not send to tracker or matcher.
+
                         # ── Liveness (Laplacian variance) ────────────────────────
                         # Top-angle cameras (Gate 1, Gate 3) see slightly blurry faces
                         # from above; lower the threshold to 80 for top-down angles.
@@ -308,7 +391,7 @@ class CCTVStreamProcessor(threading.Thread):
                             "best_match": None,
                             "best_score": 0.0,
                             "liveness": liveness,
-                            "roi_ignored": False,
+                            "roi_ignored": roi_ignored,
                             "ring_idx": ring_ref_idx,
                             "face_obj": face,
                             "enhanced_frame": enhanced,
@@ -426,8 +509,8 @@ class CCTVStreamProcessor(threading.Thread):
                     diag = ((bb[2] - bb[0]) ** 2 + (bb[3] - bb[1]) ** 2) ** 0.5
                     diags.append(diag)
                 avg_diag = float(np.mean(diags))
-                # 0.55 factor (was 0.45) gives more slack for fast-walkers in groups
-                MATCH_THRESHOLD = max(75.0, avg_diag * 0.55)
+                # 0.65 factor gives ample slack for fast-walkers and wide-angle camera perspectives
+                MATCH_THRESHOLD = max(90.0, avg_diag * 0.65)
 
             cost_matrix = np.zeros((len(detections), len(track_ids)), dtype=np.float32)
             for d_idx, det in enumerate(detections):
@@ -456,22 +539,26 @@ class CCTVStreamProcessor(threading.Thread):
                 tid = track_ids[t_idx]
                 dt = now - self.tracks[tid]["last_seen_time"]
                 # Dynamically expand search radius based on time gap to prevent tracker fragmentation during detection drops
-                # Cap dt at 1.5 seconds to prevent track ID switching / merging across different targets
-                dt_capped = min(dt, 1.5)
-                track_threshold = MATCH_THRESHOLD + 120.0 * dt_capped
+                # Cap dt at 2.0 seconds to maintain tracking across fast group entries
+                dt_capped = min(dt, 2.0)
+                track_threshold = MATCH_THRESHOLD + 150.0 * dt_capped
                 if cost_matrix[d_idx, t_idx] < track_threshold:
                     self.update_track(tid, detections[d_idx], now, frame)
                     matched_detections.add(d_idx)
                     matched_tracks.add(tid)
 
         # ── Register every unmatched detection as a new independent track ──────
-        # MAX_CONCURRENT_TRACKS=30 supports 5 people per camera across 6 cameras
-        # simultaneously, plus some slack for background noise tracks.
-        MAX_CONCURRENT_TRACKS = 30
+        MAX_CONCURRENT_TRACKS = 60
         for det_idx, det in enumerate(detections):
             if det_idx not in matched_detections:
                 if det.get("roi_ignored", False):
                     logger.info(f"[{self.name}] Skipping registration of new track in ignored ROI area at centroid {det['centroid']}")
+                    continue
+                bbox = det["bbox"]
+                w_box = bbox[2] - bbox[0]
+                h_box = bbox[3] - bbox[1]
+                # Filter tiny background noise artifacts (< 45x45 pixels)
+                if w_box < 45 or h_box < 45:
                     continue
                 if len(self.tracks) >= MAX_CONCURRENT_TRACKS:
                     logger.warning(f"[{self.name}] Max concurrent tracks ({MAX_CONCURRENT_TRACKS}) reached. Dropping new detection.")
@@ -484,10 +571,14 @@ class CCTVStreamProcessor(threading.Thread):
                 if tid not in self.tracks:
                     continue
                 disappeared_duration = now - self.tracks[tid]["last_seen_time"]
-
-                # Use faster expiry for unrecognized junk tracks to free slots quickly
+                frames_active = self.tracks[tid].get("frames_active", 0)
                 has_emp = bool(self.tracks[tid].get("best_emp_id"))
-                max_disappear = self.max_disappeared_seconds if has_emp else self.max_disappeared_unknown
+
+                # Fast eviction for short noise tracks (< 3 frames) to free slots instantly
+                if not has_emp and frames_active < 3:
+                    max_disappear = 0.8
+                else:
+                    max_disappear = self.max_disappeared_seconds if has_emp else self.max_disappeared_unknown
 
                 if not self.tracks[tid].get("crossed", False) and disappeared_duration >= max_disappear:
                     self.check_fallback_trajectory(tid, frame)
@@ -506,7 +597,6 @@ class CCTVStreamProcessor(threading.Thread):
                         del self.tracks[tid]
                 elif disappeared_duration >= max_disappear:
                     best_emp = self.tracks[tid].get("best_emp_id")
-                    frames_active = self.tracks[tid].get("frames_active", 0)
                     logger.info(f"[{self.name}] Expiring uncrossed track {tid} (emp={best_emp}, frames={frames_active}) -- no line crossing confirmed.")
                     self._id_cache.pop(tid, None)
                     del self.tracks[tid]
@@ -532,7 +622,7 @@ class CCTVStreamProcessor(threading.Thread):
         
         logger.info(f"[{self.name}] [Register Track] Attempting track {tid} registration. bbox size: {w_box}x{h_box}, face_obj exists: {face_obj is not None}")
         
-        if face_obj is not None and w_box >= 18 and h_box >= 18:
+        if face_obj is not None and w_box >= 25 and h_box >= 25:
             face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
             if face_obj.embedding is not None and self.model.embeddings_db:
                 embedding = face_obj.embedding / np.linalg.norm(face_obj.embedding)
@@ -636,53 +726,53 @@ class CCTVStreamProcessor(threading.Thread):
 
         is_entry_cam = 'entrance' in self.name.lower() or 'entry' in self.name.lower() or self.event_type == 'entry'
         if is_entry_cam:
-            return int(h * 0.65)
+            return int(h * 0.45)
         else:
-            return int(h * 0.32)
+            return int(h * 0.35)
 
     def check_track_confirmation(self, crossing_dir, curr_y, y_line):
         """Check if the track ended up on the correct destination side of y_line.
         
-        Entrance CCTV 1:
-          - Entry: Walks from door (top) to office (bottom). So Y increases, ends at Y >= y_line + 40.
-          - Exit: Walks from office (bottom) to door (top). So Y decreases, ends at Y <= y_line - 40.
-        Exit CCTV 1:
-          - Exit: Walks from office (top) to door/outside (bottom). So Y increases, ends at Y >= y_line + 40.
-          - Entry: Walks from door/outside (bottom) to office (top). So Y decreases, ends at Y <= y_line - 40.
+        Entrance / Entry CCTV:
+          - Entry: Walks from door (top) to office (bottom). So Y increases, ends at Y >= y_line + 25.
+          - Exit: Walks from office (bottom) to door (top). So Y decreases, ends at Y <= y_line - 25.
+        Exit CCTV:
+          - Exit: Walks from office (top) to door/outside (bottom). So Y increases, ends at Y >= y_line + 25.
+          - Entry: Walks from door/outside (bottom) to office (top). So Y decreases, ends at Y <= y_line - 25.
         """
         is_entry_cam = 'entrance' in self.name.lower() or 'entry' in self.name.lower() or self.event_type == 'entry'
         if is_entry_cam:
-            if crossing_dir == "entry" and curr_y >= y_line + 40:
+            if crossing_dir == "entry" and curr_y >= y_line + 25:
                 return True
-            elif crossing_dir == "exit" and curr_y <= y_line - 40:
+            elif crossing_dir == "exit" and curr_y <= y_line - 25:
                 return True
         else:
-            if crossing_dir == "exit" and curr_y >= y_line + 40:
+            if crossing_dir == "exit" and curr_y >= y_line + 25:
                 return True
-            elif crossing_dir == "entry" and curr_y <= y_line - 40:
+            elif crossing_dir == "entry" and curr_y <= y_line - 25:
                 return True
         return False
 
-    def check_hysteresis_reset(self, crossing_dir, curr_y, y_start):
+    def check_hysteresis_reset(self, crossing_dir, curr_y, y_start, y_line=None):
         """Check if the person returned back in the opposite direction of their initial crossing trajectory.
         
-        Entrance CCTV 1:
-          - Entry: Walks downwards (Y increases). Cancel if they walk back up (Y < y_start - 40).
-          - Exit: Walks upwards (Y decreases). Cancel if they walk back down (Y > y_start + 40).
-        Exit CCTV 1:
-          - Exit: Walks downwards (Y increases). Cancel if they walk back up (Y < y_start - 40).
-          - Entry: Walks upwards (Y decreases). Cancel if they walk back down (Y > y_start + 40).
+        Entrance / Entry CCTV:
+          - Entry: Walks downwards (Y increases). Cancel if they walk back up (Y < y_start - 40 or Y < y_line - 20).
+          - Exit: Walks upwards (Y decreases). Cancel if they walk back down (Y > y_start + 40 or Y > y_line + 20).
+        Exit CCTV:
+          - Exit: Walks downwards (Y increases). Cancel if they walk back up (Y < y_start - 40 or Y < y_line - 20).
+          - Entry: Walks upwards (Y decreases). Cancel if they walk back down (Y > y_start + 40 or Y > y_line + 20).
         """
         is_entry_cam = 'entrance' in self.name.lower() or 'entry' in self.name.lower() or self.event_type == 'entry'
         if is_entry_cam:
-            if crossing_dir == "entry" and curr_y < y_start - 40:
+            if crossing_dir == "entry" and (curr_y < y_start - 40 or (y_line is not None and curr_y < y_line - 20)):
                 return True
-            elif crossing_dir == "exit" and curr_y > y_start + 40:
+            elif crossing_dir == "exit" and (curr_y > y_start + 40 or (y_line is not None and curr_y > y_line + 20)):
                 return True
         else:
-            if crossing_dir == "exit" and curr_y < y_start - 40:
+            if crossing_dir == "exit" and (curr_y < y_start - 40 or (y_line is not None and curr_y < y_line - 20)):
                 return True
-            elif crossing_dir == "entry" and curr_y > y_start + 40:
+            elif crossing_dir == "entry" and (curr_y > y_start + 40 or (y_line is not None and curr_y > y_line + 20)):
                 return True
         return False
 
@@ -721,26 +811,20 @@ class CCTVStreamProcessor(threading.Thread):
             best_emp = track.get("best_emp_id")
             
             if is_gate1_entry:
-                x_left = int(w * 0.35)
-                x_right = int(w * 0.58)
                 door_y_limit = int(h * 0.44)
-                
-                # Relax horizontal start column constraint to support side-by-side group entry
-                ended_in_col = (x_left - 60 <= x_end <= x_right + 60)
-                # Spanned the door line vertically
-                spanned_door = (y_start <= door_y_limit + 25) and (y_end >= door_y_limit + 30)
-                in_door_zone = ended_in_col and spanned_door
+                in_door_corridor = (0.35 * w <= x_start <= 0.58 * w)
+                spanned_door = (y_start <= door_y_limit + 15) and (y_end >= door_y_limit + 25) and in_door_corridor
+                in_door_zone = spanned_door
             else:  # is_gate3_entry
-                x1, y1 = int(w * 0.39), int(h * 0.72)
-                x2, y2 = int(w * 0.87), int(h * 0.99)
+                x1, y1 = int(w * 0.05), int(h * 0.65)
+                x2, y2 = int(w * 0.95), int(h * 0.99)
                 def get_sloped_y(x):
                     if x <= x1: return y1
                     if x >= x2: return y2
                     return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
                 
-                ended_in_col = (x1 - 60 <= x_end <= x2 + 60)
                 spanned_door = (y_start <= get_sloped_y(x_start) + 25) and (y_end >= get_sloped_y(x_end) + 30)
-                in_door_zone = ended_in_col and spanned_door
+                in_door_zone = spanned_door
                 
             if in_door_zone:
                 track["crossed"] = True
@@ -756,31 +840,19 @@ class CCTVStreamProcessor(threading.Thread):
                     track["best_bbox"] = last_bbox
             return
 
-        if track["frames_active"] < 4:  # Relax from 5 to 4 frames to capture quick crossings
+        if track["frames_active"] < 2:  # Relaxed to 2 frames to capture fast-moving group crossings
             return
 
-        # Gate 1 Exit uses its own crossing line and x bounds (different from other exit cameras)
-        if is_gate1_exit:
-            y_line = int(h * 0.55)
-            x_left = int(w * 0.18)
-            x_right = int(w * 0.38)
-        elif is_entry_cam:
-            y_line = self.get_y_line(h)
-            x_left = int(w * 0.35)
-            x_right = int(w * 0.70)
-        elif is_exit_cam:
-            y_line = self.get_y_line(h)
-            x_left = int(w * 0.32)
-            x_right = int(w * 0.55)
-        else:
-            return
+        # Full wide-angle width coverage across all gates
+        y_line = int(h * 0.55) if is_gate1_exit else self.get_y_line(h)
+        x_left = 0
+        x_right = w
 
         if not y_line:
             return
 
         best_emp = track.get("best_emp_id")
-        padding = 60 if best_emp else 40
-        in_door_zone = x_left - padding <= x_end <= x_right + padding
+        in_door_zone = True
 
         crossed = False
         crossing_point = (int(x_end), y_line)
@@ -873,7 +945,7 @@ class CCTVStreamProcessor(threading.Thread):
             is_check_frame = (track["frames_active"] % 10 == 0)
             should_recognize = (votes_count < 5 and track["rec_attempts"] < 8) or is_check_frame
             
-            if should_recognize and w_box >= 18 and h_box >= 18:
+            if should_recognize and w_box >= 25 and h_box >= 25:
                 track["rec_attempts"] += 1
                 logger.info(f"[{self.name}] [Update Track] Track {tid} (frame {track['frames_active']}): Running recognition. bbox size: {w_box}x{h_box}")
                 face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
@@ -1065,64 +1137,40 @@ class CCTVStreamProcessor(threading.Thread):
             is_gate3_exit = self.name.lower() == 'gate 3 exit'
 
             if is_gate1_entry:
-                # Trajectory-based checking robust against diagonal paths and frame skips
                 door_y_limit = int(h * 0.44)
-                x_left = int(w * 0.35)
-                x_right = int(w * 0.58)
-
                 track_min_y = track.get("track_min_y", curr_y)
                 track_max_y = track.get("track_max_y", curr_y)
                 y_traj_start = track.get("y_start_original", track["centroids"][0][1])
-                x_traj_start = track["centroids"][0][0]
 
-                started_in_door_col = x_left - 15 <= x_traj_start <= x_right + 15
-
-                if track["frames_active"] >= 3:
-                    if is_entry_cam:
-                        # Entry: started near/above door, moved down into office (no final x restriction)
-                        if started_in_door_col and y_traj_start <= door_y_limit + 120 and curr_y > door_y_limit + 30 and (track_max_y > y_traj_start + 25):
-                            crossed = True
-                            crossing_dir = "entry"
-                            crossing_point = (int(curr_x), door_y_limit)
-                        # Exit: started deep inside office, moved up to door, ended in/near door col
-                        elif y_traj_start > door_y_limit + 100 and track_min_y <= door_y_limit + 80 and (x_left - 15 <= curr_x <= x_right + 15):
-                            crossed = True
-                            crossing_dir = "exit"
-                            crossing_point = (int(curr_x), door_y_limit)
+                if track["frames_active"] >= 2:
+                    if y_traj_start <= door_y_limit + 80 and curr_y >= door_y_limit + 15 and (track_max_y > y_traj_start + 15):
+                        crossed = True
+                        crossing_dir = "entry"
+                        crossing_point = (int(curr_x), door_y_limit)
+                    elif y_traj_start > door_y_limit + 40 and track_min_y <= door_y_limit + 80:
+                        crossed = True
+                        crossing_dir = "exit"
+                        crossing_point = (int(curr_x), door_y_limit)
 
             elif is_gate1_exit:
-                # Gate 1 Exit: person walks through glass door from office side.
-                # EXIT: starts at/above door, walks down onto porch (can exit diagonally left/right or stop to wear shoes)
-                # ENTRY: starts below door, walks up into door column
                 crossing_line_y = int(h * 0.55)
-                x_door_left  = int(w * 0.18)
-                x_door_right = int(w * 0.38)
-
                 track_min_y = track.get("track_min_y", curr_y)
                 track_max_y = track.get("track_max_y", curr_y)
                 y_traj_start = track.get("y_start_original", track["centroids"][0][1])
-                x_traj_start = track["centroids"][0][0]
 
-                started_in_door_col = x_door_left - 10 <= x_traj_start <= x_door_right + 10
-
-                if track["frames_active"] >= 3:
-                    # Exit: started at/above door, moved down onto porch/stairs (no final x restriction)
-                    if started_in_door_col and y_traj_start <= crossing_line_y + 80 and curr_y >= crossing_line_y + 20 and (track_max_y > y_traj_start + 25):
+                if track["frames_active"] >= 2:
+                    if y_traj_start <= crossing_line_y + 120 and curr_y >= crossing_line_y + 15 and (track_max_y > y_traj_start + 15):
                         crossed = True
                         crossing_dir = "exit"
                         crossing_point = (int(curr_x), crossing_line_y)
-                    # Entry: started below door, moved up into door column
-                    elif y_traj_start > crossing_line_y + 50 and track_min_y <= crossing_line_y + 50 and (x_door_left - 10 <= curr_x <= x_door_right + 10):
+                    elif y_traj_start > crossing_line_y + 30 and track_min_y <= crossing_line_y + 80:
                         crossed = True
                         crossing_dir = "entry"
                         crossing_point = (int(curr_x), crossing_line_y)
 
             elif is_gate3_entry:
-                # Gate 3 Entry sloped threshold crossing
-                x1, y1 = int(w * 0.39), int(h * 0.72)
-                x2, y2 = int(w * 0.87), int(h * 0.99)
-                
-                # Check if previous centroid was above the sloped line and current is below
+                x1, y1 = int(w * 0.05), int(h * 0.65)
+                x2, y2 = int(w * 0.95), int(h * 0.99)
                 def get_sloped_y(x):
                     if x <= x1: return y1
                     if x >= x2: return y2
@@ -1131,20 +1179,17 @@ class CCTVStreamProcessor(threading.Thread):
                 prev_line_y = get_sloped_y(prev_x)
                 curr_line_y = get_sloped_y(curr_x)
                 
-                if x1 - 30 <= curr_x <= x2 + 30:
-                    if prev_y <= prev_line_y and curr_y > curr_line_y:
-                        crossed = True
-                        crossing_dir = "entry"
-                        crossing_point = (int(curr_x), int(curr_line_y))
-                    elif prev_y >= prev_line_y and curr_y < curr_line_y:
-                        crossed = True
-                        crossing_dir = "exit"
-                        crossing_point = (int(curr_x), int(curr_line_y))
+                if prev_y <= prev_line_y and curr_y > curr_line_y:
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_x), int(curr_line_y))
+                elif prev_y >= prev_line_y and curr_y < curr_line_y:
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_x), int(curr_line_y))
             elif is_gate3_exit:
-                # Gate 3 Exit sloped threshold crossing
-                x1, y1 = int(w * 0.24), int(h * 0.77)
-                x2, y2 = int(w * 0.58), int(h * 0.63)
-                
+                x1, y1 = int(w * 0.05), int(h * 0.77)
+                x2, y2 = int(w * 0.95), int(h * 0.63)
                 def get_sloped_y(x):
                     if x <= x1: return y1
                     if x >= x2: return y2
@@ -1153,43 +1198,26 @@ class CCTVStreamProcessor(threading.Thread):
                 prev_line_y = get_sloped_y(prev_x)
                 curr_line_y = get_sloped_y(curr_x)
                 
-                y_start = track.get("y_start_original", track["centroids"][0][1])
-                x_start = track["centroids"][0][0]
-                line_y_start = get_sloped_y(x_start)
-                
-                started_inside_gate = (y_start <= line_y_start + 250) and (int(w * 0.20) - 30 <= x_start <= int(w * 0.58) + 30)
-                
-                if started_inside_gate:
-                    if prev_y <= prev_line_y and curr_y > curr_line_y:
-                        crossed = True
-                        crossing_dir = "exit"
-                        crossing_point = (int(curr_x), int(curr_line_y))
+                if prev_y <= prev_line_y and curr_y > curr_line_y:
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_x), int(curr_line_y))
             else:
-                # Gate 2 (original strict line-crossing)
-                if is_entry_cam:
-                    y_line = self.get_y_line(h)
-                    x_left = int(w * 0.35)
-                    x_right = int(w * 0.70)
-                else:
-                    y_line = self.get_y_line(h)
-                    x_left = int(w * 0.32)
-                    x_right = int(w * 0.55)
+                # Gate 2 (full wide-angle line crossing)
+                y_line = self.get_y_line(h)
 
-                # Check horizontal segment crossing
                 if prev_y <= y_line < curr_y:
                     dy = curr_y - prev_y
                     x_intersect = prev_x + (curr_x - prev_x) * (y_line - prev_y) / dy if dy > 0 else curr_x
-                    if x_left - 30 <= x_intersect <= x_right + 30:
-                        crossed = True
-                        crossing_point = (int(x_intersect), y_line)
-                        crossing_dir = "entry" if is_entry_cam else "exit"
+                    crossed = True
+                    crossing_point = (int(x_intersect), y_line)
+                    crossing_dir = "entry" if is_entry_cam else "exit"
                 elif prev_y >= y_line > curr_y:
                     dy = prev_y - curr_y
                     x_intersect = prev_x + (curr_x - prev_x) * (prev_y - y_line) / dy if dy > 0 else curr_x
-                    if x_left - 30 <= x_intersect <= x_right + 30:
-                        crossed = True
-                        crossing_point = (int(x_intersect), y_line)
-                        crossing_dir = "exit" if is_entry_cam else "entry"
+                    crossed = True
+                    crossing_point = (int(x_intersect), y_line)
+                    crossing_dir = "exit" if is_entry_cam else "entry"
 
             if crossed:
                 track["crossed"] = True
@@ -1209,7 +1237,8 @@ class CCTVStreamProcessor(threading.Thread):
                         track["best_emp_id"] = det.get("best_match")
                         track["best_confidence"] = det.get("best_score")
 
-        # Deferred/Hysteresis Crossing Confirmation
+        # Fast Immediate Crossing Confirmation
+        # Full Movement Hysteresis Validation
         if track.get("crossed", False) and not track.get("confirmed", False):
             y_line = self.get_y_line(h)
             crossing_dir = track.get("crossing_direction")
@@ -1217,7 +1246,7 @@ class CCTVStreamProcessor(threading.Thread):
             
             # Check if they returned back (hysteresis reset)
             y_start_val = track.get("y_start_original", track["centroids"][0][1])
-            if self.check_hysteresis_reset(crossing_dir, curr_centroid[1], y_start_val):
+            if self.check_hysteresis_reset(crossing_dir, curr_centroid[1], y_start_val, y_line=y_line):
                 track["crossed"] = False
                 track["crossing_point"] = None
                 track["crossing_direction"] = ""
@@ -1245,16 +1274,42 @@ class CCTVStreamProcessor(threading.Thread):
             emp_id = "unknown"
             is_unknown = True
 
-        # Resolve event direction
-        resolved_event = track.get("crossing_direction")
-        if not resolved_event or resolved_event not in ["entry", "exit"]:
-            resolved_event = direction
-
-        # If camera has a strict event type filter (entry or exit), ignore mismatching directions
-        if self.event_type in ["entry", "exit"]:
-            if resolved_event != self.event_type:
-                logger.info(f"[{self.name}] Ignoring detected {resolved_event} event because camera is configured strictly for {self.event_type}")
+            # 1. Require minimum active frames (real human walking in view >= 5 frames)
+            if track.get("frames_active", 0) < 5:
+                logger.info(f"[{self.name}] Skipping unknown visitor log for track {tid} (too short: {track.get('frames_active')} frames).")
                 return
+
+            # 2. Require face crop size and human face aspect ratio
+            bx1, by1, bx2, by2 = bbox
+            bw, bh = bx2 - bx1, by2 - by1
+            aspect_ratio = bw / float(bh) if bh > 0 else 0.0
+            if bw < 50 or bh < 50 or aspect_ratio < 0.60 or aspect_ratio > 1.45:
+                logger.info(f"[{self.name}] Skipping unknown log for non-human shape on track {tid} ({bw:.0f}x{bh:.0f}, ratio={aspect_ratio:.2f}).")
+                return
+
+            # 3. Require liveness/sharpness (filters out blurry plant leaves, reflections on glass, car windows)
+            if not track.get("liveness_passed", False):
+                logger.info(f"[{self.name}] Skipping unknown log for blurry/reflection object on track {tid} (liveness failed).")
+                return
+
+        # 4. Require genuine walking trajectory displacement (human walking across frame >= 45px)
+        track_min_x = track.get("track_min_x", 0)
+        track_max_x = track.get("track_max_x", 0)
+        track_min_y = track.get("track_min_y", 0)
+        track_max_y = track.get("track_max_y", 0)
+        disp_x = abs(track_max_x - track_min_x)
+        disp_y = abs(track_max_y - track_min_y)
+        if disp_x < 45 and disp_y < 45:
+            logger.info(f"[{self.name}] Skipping event for stationary background track {tid} (disp={disp_x:.0f}x{disp_y:.0f}).")
+            return
+
+        # Resolve event direction (default to camera's configured event type if set)
+        if self.event_type in ["entry", "exit"]:
+            resolved_event = self.event_type
+        else:
+            resolved_event = track.get("crossing_direction")
+            if not resolved_event or resolved_event not in ["entry", "exit"]:
+                resolved_event = direction
 
         # Cooldown check (only for recognized employees).
         # Key is per (employee, event_type) so entry cooldown does not block exit and vice versa.
@@ -1401,49 +1456,24 @@ class CCTVStreamProcessor(threading.Thread):
         if crossing_pt is not None:
             cv2.circle(audit_frame, tuple(map(int, crossing_pt)), 8, (0, 255, 255), -1)
 
-        video_url = ""
-        frames_buffer = track.get("frames_buffer", [])
-        if len(frames_buffer) > 0:
-            try:
-                out_dir = r"D:\Whatsapp Attendance Tracking\public\uploads\camera_videos"
-                os.makedirs(out_dir, exist_ok=True)
-                video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.mp4"
-                video_path = os.path.join(out_dir, video_filename)
-                
-                h_f, w_f = frames_buffer[0].shape[:2]
-                # Try H.264 avc1 codec first (supported via openh264 DLL)
-                fourcc = cv2.VideoWriter_fourcc(*'avc1')
-                out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
-                
-                # Fallback 1: MPEG-4 Part 2
-                if not out.isOpened():
-                    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                    out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
-                
-                # Fallback 2: WebM VP8
-                if not out.isOpened():
-                    video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.webm"
-                    video_path = os.path.join(out_dir, video_filename)
-                    fourcc = cv2.VideoWriter_fourcc(*'VP80')
-                    out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
-                
-                if out.isOpened():
-                    for f in frames_buffer:
-                        out.write(f)
-                    out.release()
-                    video_url = f"/uploads/camera_videos/{video_filename}"
-                    logger.info(f"[{self.name}] Saved track video to {video_url}")
-                else:
-                    logger.error(f"[{self.name}] Failed to initialize VideoWriter for track video.")
-            except Exception as vid_err:
-                logger.error(f"[{self.name}] Error saving track video: {vid_err}")
-            finally:
-                track["frames_buffer"] = []
+        frames_buffer = list(track.get("frames_buffer", []))
+        track["frames_buffer"] = []
 
         _, buffer = cv2.imencode('.jpg', audit_frame)
         jpg_as_text = base64.b64encode(buffer).decode('utf-8')
 
-        self.report_attendance(emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64=raw_face_base64, video_url=video_url)
+        out_dir = r"D:\Whatsapp Attendance Tracking\public\uploads\camera_videos"
+        if len(frames_buffer) > 0:
+            def on_video_saved(v_url):
+                self.report_attendance(emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64=raw_face_base64, video_url=v_url)
+            
+            try:
+                video_encode_queue.put_nowait((frames_buffer, out_dir, emp_id, self.name, on_video_saved))
+            except queue.Full:
+                logger.warning(f"[{self.name}] Video encoder queue full. Reporting attendance immediately.")
+                self.report_attendance(emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64=raw_face_base64, video_url="")
+        else:
+            self.report_attendance(emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64=raw_face_base64, video_url="")
 
     def report_attendance(self, employee_id, confidence, image_base64_raw, event_type=None, status=None, raw_face_base64="", video_url=""):
         try:
@@ -1635,7 +1665,7 @@ class CCTVStreamProcessor(threading.Thread):
         self.running = False
 
 
-def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=0.38, node_server="http://localhost:3000", invert_direction=False, y_line_percent=None):
+def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=0.38, node_server="http://localhost:3000", invert_direction=False, y_line_percent=None, ignore_roi=None):
     with active_cameras_lock:
         if camera_id in active_cameras:
             existing = active_cameras[camera_id]
@@ -1645,7 +1675,8 @@ def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=
                 existing.name == name and
                 existing.threshold == threshold and
                 existing.invert_direction == invert_direction and
-                getattr(existing, '_y_line_percent', None) == y_line_percent):
+                getattr(existing, '_y_line_percent', None) == y_line_percent and
+                getattr(existing, 'ignore_roi', None) == (ignore_roi or [])):
                 logger.info(f"Camera thread {camera_id} is already running with identical configuration. Skipping restart.")
                 return True
                 
@@ -1656,7 +1687,7 @@ def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=
                 logger.warning(f"Old camera thread {camera_id} did not stop within 5 seconds. Forcing removal from active cache.")
             del active_cameras[camera_id]
             
-        processor = CCTVStreamProcessor(camera_id, name, source, site_name, event_type, threshold, node_server, invert_direction)
+        processor = CCTVStreamProcessor(camera_id, name, source, site_name, event_type, threshold, node_server, invert_direction, ignore_roi=ignore_roi)
         processor._y_line_percent = y_line_percent  # None = use default; float = override
         processor.daemon = True
         processor.start()

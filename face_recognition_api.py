@@ -96,7 +96,9 @@ def _restore_cameras():
                         cfg.get('event_type', 'auto'),
                         cfg.get('threshold', 0.51),
                         node_server,
-                        cfg.get('invert_direction', False)
+                        cfg.get('invert_direction', False),
+                        cfg.get('y_line_percent'),
+                        cfg.get('ignore_roi')
                     )
                     logger.info(f"[Auto-Restore] Restarted camera: {cfg['name']}")
                 except Exception as ex:
@@ -361,16 +363,21 @@ def cctv_start():
         if not camera_id or not name or not source:
             return jsonify({'error': 'camera_id, name, and source are required'}), 400
         
+        y_line_percent = data.get('y_line_percent') if isinstance(data, dict) else None
+        ignore_roi = data.get('ignore_roi') if isinstance(data, dict) else None
+
         # Persist config so we can restore after restart
         _save_camera_config(camera_id, {
             'name': name, 'source': source, 'site_name': site_name,
             'event_type': event_type, 'threshold': threshold,
-            'invert_direction': invert_direction
+            'invert_direction': invert_direction,
+            'y_line_percent': y_line_percent,
+            'ignore_roi': ignore_roi
         })
 
         import cctv_processor
         success = cctv_processor.start_cctv_thread(
-            camera_id, name, source, site_name, event_type, threshold, node_server, invert_direction
+            camera_id, name, source, site_name, event_type, threshold, node_server, invert_direction, y_line_percent, ignore_roi
         )
         
         return jsonify({'success': success, 'message': f'CCTV thread started for camera {name}'})
