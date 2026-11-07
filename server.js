@@ -384,11 +384,11 @@ app.use(express.static(path.join(__dirname, 'public'), {
   etag: true,               // Enable ETag for validation
   lastModified: true,
   setHeaders: (res, filePath) => {
-    // HTML files must not be cached so refreshed UI is always served
-    if (filePath.endsWith('.html')) {
+    // HTML files and dynamic app.js must not be cached so updated UI features are always served
+    if (filePath.endsWith('.html') || filePath.endsWith('app.js')) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
-    // Large immutable JS/CSS/image bundles: cache for 7 days
+    // Static libraries and icons: cache for 7 days
     else if (
       filePath.endsWith('.js') ||
       filePath.endsWith('.css') ||
@@ -2394,8 +2394,89 @@ app.post('/api/attendance/camera/edit', (req, res) => {
   }
 });
 
+// DELETE Camera Attendance Event by ID
+app.delete(['/api/attendance/camera/:id', '/api/camera/events/:id'], (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id) {
+      return res.status(400).json({ error: 'Event ID is required.' });
+    }
+
+    const db = database.read();
+    
+    // Find the camera event
+    const eventIndex = (db.cameraEvents || []).findIndex(e => e.id === id);
+    if (eventIndex === -1) {
+      const cctvIdx = (db.cctvEvents || []).findIndex(e => e.id === id);
+      if (cctvIdx !== -1) {
+        db.cctvEvents.splice(cctvIdx, 1);
+        database.writeAtomic(db);
+        io.emit('camera_event_deleted', { id });
+        return res.json({ success: true, message: 'Camera event deleted.' });
+      }
+      return res.status(404).json({ error: 'Camera event not found.' });
+    }
+
+    const event = db.cameraEvents[eventIndex];
+    const empId = event.employeeId;
+    const eventTime = event.timestamp;
+    const eventDate = event.date;
+
+    // 1. Remove the camera event record
+    db.cameraEvents.splice(eventIndex, 1);
+    if (db.cctvEvents) {
+      db.cctvEvents = db.cctvEvents.filter(e => e.id !== id);
+    }
+    database.writeAtomic(db);
+
+    // 2. Remove the punch from the employee's attendance record
+    const attendance = (db.attendance || []).find(a => a.employeeId === empId && a.date === eventDate);
+    if (attendance) {
+      const targetTimeStr = new Date(eventTime).getTime();
+      attendance.punches = (attendance.punches || []).filter(p => {
+        const pTimeStr = new Date(p.time).getTime();
+        const timeDiff = Math.abs(pTimeStr - targetTimeStr);
+        return !(p.source === 'CCTV' && timeDiff < 5000);
+      });
+
+      if (attendance.punches.length === 0) {
+        db.attendance = db.attendance.filter(a => a.id !== attendance.id);
+        database.writeAtomic(db);
+        io.emit('attendance_updated', { id: attendance.id, status: 'deleted', employeeId: empId, date: eventDate });
+      } else {
+        const inPunches = attendance.punches.filter(p => p.type === 'in');
+        const outPunches = attendance.punches.filter(p => p.type === 'out');
+        
+        if (inPunches.length > 0) {
+          inPunches.sort((a,b) => new Date(a.time) - new Date(b.time));
+          attendance.checkIn = inPunches[0].time;
+        } else {
+          const sorted = [...attendance.punches].sort((a,b) => new Date(a.time) - new Date(b.time));
+          attendance.checkIn = sorted[0].time;
+        }
+
+        if (outPunches.length > 0) {
+          outPunches.sort((a,b) => new Date(b.time) - new Date(a.time));
+          attendance.checkOut = outPunches[0].time;
+        } else {
+          attendance.checkOut = null;
+        }
+
+        database.saveAttendance(attendance);
+        io.emit('attendance_updated', attendance);
+      }
+    }
+
+    io.emit('camera_event_deleted', { id });
+    res.json({ success: true, message: 'Camera attendance event deleted successfully.' });
+  } catch (err) {
+    console.error('[CameraDelete] Failed to delete camera event:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Face Recognition Integration (via Python service)
-const FACE_RECOGNITION_SERVICE = process.env.FACE_RECOGNITION_URL || 'http://localhost:5000';
+const FACE_RECOGNITION_SERVICE = process.env.FACE_RECOGNITION_URL || 'http://127.0.0.1:5000';
 
 // Health check for face recognition service
 app.get('/api/face/health', async (req, res) => {
@@ -3354,7 +3435,7 @@ app.post('/api/cctv', async (req, res) => {
             source: savedCamera.source,
             site_name: siteName,
             event_type: savedCamera.eventType,
-            threshold: savedCamera.threshold || 0.38
+            threshold: savedCamera.threshold || 0.36
           })
         });
       } catch (err) {
@@ -3529,7 +3610,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
       return res.status(404).json({ error: 'Employee not found.' });
     }
     
-    const now = new Date();
+    const now = req.body.timestamp ? new Date(req.body.timestamp) : new Date();
     const timestamp = now.toISOString();
     const eventDate = timestamp.split('T')[0];
     
@@ -3711,7 +3792,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
     
     // 1. Record camera event log
     const cameraEvent = {
-      id: `cctv_log_${Date.now()}`,
+      id: req.body.id || `cctv_log_${Date.now()}`,
       employeeId: employee.id,
       employeeName: employee.name,
       eventType: resolvedEventType,
@@ -6697,7 +6778,7 @@ server.listen(PORT, () => {
             source: cam.source,
             site_name: siteName,
             event_type: cam.eventType,
-            threshold: cam.threshold || 0.38
+            threshold: cam.threshold || 0.36
           })
         });
       } catch (err) {
@@ -6741,7 +6822,11 @@ server.listen(PORT, () => {
       const resp = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/status`, { signal: AbortSignal.timeout(5000) });
       if (!resp.ok) { _apiWasOffline = true; return; }
       const statusData = await resp.json();
-      const runningIds = new Set(Object.keys(statusData.cameras || {}));
+      const runningIds = new Set(
+        Object.entries(statusData.cameras || {})
+          .filter(([_, cam]) => cam && cam.running)
+          .map(([id]) => id)
+      );
 
       const cameras = database.getCctvCameras();
       const db = database.read();
@@ -6752,7 +6837,7 @@ server.listen(PORT, () => {
         if (_apiWasOffline) {
           console.log('[API Watchdog] Python API came back online — re-starting all cameras...');
         } else {
-          console.log(`[API Watchdog] ${missingCams.length} camera(s) missing — re-starting them...`);
+          console.log(`[API Watchdog] ${missingCams.length} camera(s) missing or offline — re-starting them...`);
         }
         _apiWasOffline = false;
 
@@ -6769,7 +6854,10 @@ server.listen(PORT, () => {
                 source: cam.source,
                 site_name: siteName,
                 event_type: cam.eventType,
-                threshold: cam.threshold || 0.38
+                threshold: cam.threshold || 0.36,
+                invert_direction: cam.invertDirection,
+                y_line_percent: cam.yLinePercent,
+                ignore_roi: cam.ignoreRoi
               }),
               signal: AbortSignal.timeout(5000)
             });

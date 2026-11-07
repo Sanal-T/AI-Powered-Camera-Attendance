@@ -8,7 +8,7 @@ import numpy as np
 import base64
 import logging
 import traceback
-from collections import OrderedDict
+from collections import OrderedDict, deque
 try:
     from scipy.optimize import linear_sum_assignment
     _HAS_SCIPY = True
@@ -48,21 +48,26 @@ def _video_encode_worker():
                     os.makedirs(out_dir, exist_ok=True)
                     h_f, w_f = frames_buffer[0].shape[:2]
                     
-                    # Try WebM (VP80) first as it is 100% natively supported across all HTML5 browsers
-                    video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.webm"
+                    video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.mp4"
                     video_path = os.path.join(out_dir, video_filename)
-                    fourcc = cv2.VideoWriter_fourcc(*'VP80')
-                    out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
+                    fourcc = cv2.VideoWriter_fourcc(*'avc1')
+                    out = cv2.VideoWriter(video_path, fourcc, 10.0, (w_f, h_f))
                     
+                    if not out.isOpened():
+                        fourcc = cv2.VideoWriter_fourcc(*'H264')
+                        out = cv2.VideoWriter(video_path, fourcc, 10.0, (w_f, h_f))
+                        
+                    if not out.isOpened():
+                        video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.webm"
+                        video_path = os.path.join(out_dir, video_filename)
+                        fourcc = cv2.VideoWriter_fourcc(*'VP80')
+                        out = cv2.VideoWriter(video_path, fourcc, 10.0, (w_f, h_f))
+                        
                     if not out.isOpened():
                         video_filename = f"video_{int(time.time() * 1000)}_{emp_id}.mp4"
                         video_path = os.path.join(out_dir, video_filename)
-                        fourcc = cv2.VideoWriter_fourcc(*'H264')
-                        out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
-                        
-                    if not out.isOpened():
                         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                        out = cv2.VideoWriter(video_path, fourcc, 15.0, (w_f, h_f))
+                        out = cv2.VideoWriter(video_path, fourcc, 10.0, (w_f, h_f))
                     
                     if out.isOpened():
                         for f in frames_buffer:
@@ -140,12 +145,97 @@ def crossing_direction(l1, l2, t_prev, t_curr):
     return "entry" if cross_z > 0 else "exit"
 
 
+def draw_gate_boundary_overlay(frame, cam_name, event_type="entry"):
+    """
+    Draw tailored gate corridor, threshold lines, and labels on frame for all 6 CCTV cameras.
+    """
+    if frame is None:
+        return frame
+    h, w = frame.shape[:2]
+    name_lower = (cam_name or "").lower()
+    is_entry = 'entrance' in name_lower or 'entry' in name_lower or event_type == 'entry'
+    
+    is_gate1_entry = name_lower == 'gate 1 entry'
+    is_gate1_exit = name_lower == 'gate 1 exit'
+    is_gate2_entry = name_lower == 'gate 2 entry'
+    is_gate2_exit = name_lower == 'gate 2 exit'
+    is_gate3_entry = name_lower == 'gate 3 entry'
+    is_gate3_exit = name_lower == 'gate 3 exit'
+    
+    if is_gate1_entry:
+        y_door = int(h * 0.44)
+        x_left = int(w * 0.33)
+        x_right = int(w * 0.62)
+        cv2.line(frame, (x_left, y_door), (x_right, y_door), (0, 0, 255), 2)
+        cv2.line(frame, (x_left, 0), (x_left, y_door), (0, 255, 255), 1)
+        cv2.line(frame, (x_right, 0), (x_right, y_door), (0, 255, 255), 1)
+        cv2.putText(frame, "GATE 1 ENTRY (GLASS DOOR)", (x_left + 5, y_door - 10), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
+    elif is_gate1_exit:
+        crossing_line_y = int(h * 0.55)
+        x_door_left  = int(w * 0.16)
+        x_door_right = int(w * 0.40)
+        cv2.line(frame, (x_door_left, crossing_line_y), (x_door_right, crossing_line_y), (0, 255, 255), 2)
+        cv2.line(frame, (x_door_left, 0), (x_door_left, crossing_line_y), (0, 255, 255), 1)
+        cv2.line(frame, (x_door_right, 0), (x_door_right, crossing_line_y), (0, 255, 255), 1)
+        cv2.putText(frame, "GATE 1 EXIT (RUBBER MAT)", (x_door_left + 5, crossing_line_y - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 2)
+    elif is_gate2_entry:
+        y_line = int(h * 0.65)
+        x_left = int(w * 0.33)
+        x_right = int(w * 0.72)
+        cv2.line(frame, (x_left, y_line), (x_right, y_line), (0, 0, 255), 2)
+        cv2.line(frame, (x_left, 0), (x_left, y_line), (0, 255, 255), 1)
+        cv2.line(frame, (x_right, 0), (x_right, y_line), (0, 255, 255), 1)
+        cv2.putText(frame, "GATE 2 ENTRY (FLOOR MAT)", (x_left + 5, y_line - 10), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
+    elif is_gate2_exit:
+        y_line = int(h * 0.68)
+        x_left = int(w * 0.28)
+        x_right = int(w * 0.58)
+        cv2.line(frame, (x_left, y_line), (x_right, y_line), (0, 255, 255), 2)
+        cv2.line(frame, (x_left, 0), (x_left, y_line), (0, 255, 255), 1)
+        cv2.line(frame, (x_right, 0), (x_right, y_line), (0, 255, 255), 1)
+        cv2.putText(frame, "GATE 2 EXIT (DOORSTEP)", (x_left + 5, y_line - 10), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 2)
+    elif is_gate3_entry:
+        p1 = (int(w * 0.36), int(h * 0.71))
+        p2 = (int(w * 0.88), int(h * 0.98))
+        x_left = int(w * 0.33)
+        x_right = int(w * 0.95)
+        cv2.line(frame, (x_left, 0), p1, (0, 255, 255), 1)
+        cv2.line(frame, (x_right, 0), p2, (0, 255, 255), 1)
+        cv2.line(frame, p1, p2, (0, 0, 255), 2)
+        cv2.putText(frame, "GATE 3 ENTRY (SLANTED RAIL)", (p1[0] + 10, p1[1] - 10), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+    elif is_gate3_exit:
+        p1 = (int(w * 0.22), int(h * 0.77))
+        p2 = (int(w * 0.58), int(h * 0.63))
+        x_left = int(w * 0.18)
+        x_right = int(w * 0.65)
+        cv2.line(frame, (x_left, 0), p1, (0, 255, 255), 1)
+        cv2.line(frame, (x_right, 0), p2, (0, 255, 255), 1)
+        cv2.line(frame, p1, p2, (0, 255, 255), 2)
+        cv2.putText(frame, "GATE 3 EXIT (SLANTED RAIL)", (p1[0] + 10, p1[1] - 10), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+    else:
+        y_line = int(h * (0.60 if is_entry else 0.55))
+        x_left = int(w * (0.35 if is_entry else 0.32))
+        x_right = int(w * (0.70 if is_entry else 0.55))
+        cv2.line(frame, (0, y_line), (w, y_line), (0, 0, 255), 2)
+        cv2.line(frame, (x_left, 0), (x_left, h), (0, 255, 255), 1)
+        cv2.line(frame, (x_right, 0), (x_right, h), (0, 255, 255), 1)
+        cv2.putText(frame, "ATTENDANCE BOUNDARY", (x_left + 10, y_line - 10), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
+    return frame
+
+
 # ==========================================================================
 # CCTV STREAM PROCESSOR WITH ADVANCED SEQUENCE STATE MACHINE
 # ==========================================================================
 
 class CCTVStreamProcessor(threading.Thread):
-    def __init__(self, camera_id, name, source, site_name, event_type, threshold=0.38, node_server="http://localhost:3000", invert_direction=False, ignore_roi=None):
+    def __init__(self, camera_id, name, source, site_name, event_type, threshold=0.36, node_server="http://localhost:3000", invert_direction=False, ignore_roi=None):
         super().__init__()
         self.camera_id = camera_id
         self.name = name
@@ -156,25 +246,6 @@ class CCTVStreamProcessor(threading.Thread):
         self.node_server = node_server
         self.invert_direction = invert_direction
         self.ignore_roi = ignore_roi or []
-        if not self.ignore_roi and 'gate 2 entry' in self.name.lower():
-            self.ignore_roi = [
-                [0.0, 0.0, 0.34, 1.0],
-                [0.66, 0.0, 1.0, 1.0]
-            ]
-        elif not self.ignore_roi and 'gate 2 exit' in self.name.lower():
-            self.ignore_roi = [
-                [0.0, 0.0, 0.31, 1.0],
-                [0.55, 0.0, 1.0, 0.80]
-            ]
-        elif not self.ignore_roi and 'gate 1 exit' in self.name.lower():
-            self.ignore_roi = [
-                [0.38, 0.0, 1.0, 1.0]
-            ]
-        elif not self.ignore_roi and 'gate 1 entry' in self.name.lower():
-            self.ignore_roi = [
-                [0.0, 0.0, 0.35, 1.0],
-                [0.56, 0.0, 1.0, 1.0]
-            ]
         
         self.running = False
         self.latest_frame = None
@@ -194,16 +265,20 @@ class CCTVStreamProcessor(threading.Thread):
         self._frame_ring_size = 64
         self._frame_ring_lock = threading.Lock()
 
-        # LRU identity cache: reuse last resolved identity and skip full matrix multiply.
-        # Capacity=20 covers full 30-person rush hour crowds.
+        # Rolling continuous video buffer for smooth 4-6 second MP4 clips (180 frames @ 10 FPS = 18s window)
+        self.video_ring = deque(maxlen=350)
+        self.video_ring_lock = threading.Lock()
+        self._last_video_frame_time = 0.0
+
+        # In-memory LRU identity cache: prevents dropping known identity across brief detection misses
         self._id_cache = OrderedDict()  # key: track_id → (best_emp_id, best_conf, votes)
         self._id_cache_max = 20
 
         # Centroid tracker details (Multi-target face tracking)
         self.tracks = {}  # { track_id: { ... } }
         self.next_track_id = 0
-        self.max_disappeared_seconds = 1.2   # 1.2s after leaving camera field, full movement is confirmed
-        self.max_disappeared_unknown = 1.5   # 1.5s for unrecognized targets
+        self.max_disappeared_seconds = 2.5   # 2.5s after leaving camera field, movement is confirmed
+        self.max_disappeared_unknown = 3.0   # 3.0s for unrecognized targets
         self.cooldowns = {}  # { "employee_id_eventtype": timestamp }
         self.cooldown_seconds = 2  # Reduced to 2s for rapid group entries
         
@@ -230,20 +305,22 @@ class CCTVStreamProcessor(threading.Thread):
         return False
 
 
+    def _open_source(self):
+        if isinstance(self.source, int):
+            c = cv2.VideoCapture(self.source)
+        else:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "tls_verify;0;stimeout;5000000;rtsp_transport;tcp;fflags;nobuffer;max_delay;500000"
+            c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+            c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return c
+
     def run(self):
         self.running = True
         logger.info(f"[{self.name}] Starting multi-person stream capture on: {self.source}")
         
-        if isinstance(self.source, int):
-            cap = cv2.VideoCapture(self.source)
-        else:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "tls_verify;0;stimeout;5000000;rtsp_transport;tcp"
-            cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
-            
+        cap = self._open_source()
         if not cap.isOpened():
-            logger.error(f"[{self.name}] Failed to open video source: {self.source}")
-            self.running = False
-            return
+            logger.warning(f"[{self.name}] Initial connection to {self.source} pending. Entering persistent retry grab loop...")
 
         # ── Frame-grab thread ─────────────────────────────────────────────────
         def grab_loop():
@@ -251,24 +328,69 @@ class CCTVStreamProcessor(threading.Thread):
             last_frame_time = time.time()
             while self.running:
                 try:
-                    ret, frame = cap.read()
+                    # Persistent connect/reconnect if camera is offline or not opened
+                    if cap is None or not cap.isOpened():
+                        time.sleep(2.0)
+                        if not self.running:
+                            break
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+                        cap = self._open_source()
+                        if cap.isOpened():
+                            logger.info(f"[{self.name}] Connected to video source: {self.source}")
+                            last_frame_time = time.time()
+                        else:
+                            time.sleep(3.0)
+                            continue
+
+                    # Fast grab to check for frames and drain socket backlog
+                    t_grab_start = time.time()
+                    ret = cap.grab()
                     if ret:
-                        self.latest_frame = frame
-                        self.latest_frame_time = time.time()
-                        last_frame_time = time.time()
+                        # If packets are returning instantly (<15ms), they are from internal socket backlog.
+                        # Drain up to 80 backlogged frames to jump directly to the live camera head!
+                        drain_count = 0
+                        while (time.time() - t_grab_start) < 0.015 and drain_count < 80:
+                            t_prev = time.time()
+                            next_ret = cap.grab()
+                            if not next_ret:
+                                break
+                            ret = next_ret
+                            drain_count += 1
+                            t_grab_start = t_prev
+
+                        # Decode the live frame
+                        ret_dec, frame = cap.retrieve()
+                        if ret_dec and frame is not None:
+                            now_v = time.time()
+                            self.latest_frame = frame
+                            self.latest_frame_time = now_v
+                            last_frame_time = now_v
+
+                            # Downscale and store in rolling continuous video ring at ~10 FPS
+                            if now_v - self._last_video_frame_time >= 0.09:
+                                self._last_video_frame_time = now_v
+                                h_orig, w_orig = frame.shape[:2]
+                                v_w = 640
+                                v_h = int(h_orig * (640 / w_orig))
+                                v_frame = cv2.resize(frame, (v_w, v_h), interpolation=cv2.INTER_LINEAR)
+                                with self.video_ring_lock:
+                                    self.video_ring.append((now_v, v_frame))
                     else:
                         if time.time() - last_frame_time > 5.0:
                             logger.warning(f"[{self.name}] RTSP stream inactive for 5s. Reconnecting...")
-                            cap.release()
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
                             time.sleep(1.0)
-                            if isinstance(self.source, int):
-                                cap = cv2.VideoCapture(self.source)
-                            else:
-                                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "tls_verify;0;stimeout;5000000;rtsp_transport;tcp"
-                                cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+                            cap = self._open_source()
                             last_frame_time = time.time()
                         else:
-                            time.sleep(0.05)
+                            time.sleep(0.02)
                 except Exception as e:
                     logger.error(f"[{self.name}] Error in grab loop: {e}")
                     time.sleep(1.0)
@@ -316,13 +438,13 @@ class CCTVStreamProcessor(threading.Thread):
                         continue
 
                     # Adaptive frame skip:
-                    #   0 active tracks  → process every 2nd frame  (save CPU when idle)
+                    #   0 active tracks  → process every 3rd frame  (save CPU when idle)
                     #   1+ active tracks → process every frame      (max accuracy when busy)
                     n_tracks = len(self.tracks)
-                    skip = 2 if n_tracks == 0 else 1
+                    skip = 3 if n_tracks == 0 else 1
                     frame_counter += 1
                     if frame_counter % skip != 0:
-                        time.sleep(0.02)
+                        time.sleep(0.01)
                         continue
 
                     # Store frame in shared ring buffer (no copy — ring holds references)
@@ -337,14 +459,31 @@ class CCTVStreamProcessor(threading.Thread):
 
                     # Detect all faces via fast detector
                     h, w = frame.shape[:2]
-                    raw_faces, enhanced = self.model.detect_faces(frame)
+                    raw_faces, proc_frame = self.model.detect_faces(frame)
 
-                    target_h = 720
-                    target_w = int(w * (target_h / h))
-                    scale_x = w / target_w
-                    scale_y = h / target_h
+                    proc_h, proc_w = proc_frame.shape[:2]
+                    scale_x = w / proc_w
+                    scale_y = h / proc_h
+
+                    # Detect full-body poses and leg keypoints when faces or active tracks exist
+                    # Rate-limited to every 3rd frame to eliminate CPU lock contention across 6 cameras.
+                    raw_poses = []
+                    should_run_pose = (len(raw_faces) > 0 or len(self.tracks) > 0) and (frame_counter % 3 == 0)
+                    if should_run_pose:
+                        raw_poses = self.model.detect_poses(proc_frame, conf=0.25, imgsz=320)
+                        for p in raw_poses:
+                            p["head_point"] = (int(p["head_point"][0] * scale_x), int(p["head_point"][1] * scale_y))
+                            p["feet_point"] = (int(p["feet_point"][0] * scale_x), int(p["feet_point"][1] * scale_y))
+                            if p["knees_y"] is not None:
+                                p["knees_y"] = p["knees_y"] * scale_y
+                            if p["ankles_y"] is not None:
+                                p["ankles_y"] = p["ankles_y"] * scale_y
+                            pb = p["body_bbox"]
+                            p["body_bbox"] = [int(pb[0] * scale_x), int(pb[1] * scale_y), int(pb[2] * scale_x), int(pb[3] * scale_y)]
 
                     detections = []
+                    matched_pose_indices = set()
+
                     for face in raw_faces:
                         bbox = face.bbox
                         x1, y1, x2, y2 = map(int, bbox)
@@ -357,6 +496,53 @@ class CCTVStreamProcessor(threading.Thread):
                         cx_scaled = int((x1_scaled + x2_scaled) / 2)
                         cy_scaled = int((y1_scaled + y2_scaled) / 2)
                         bbox_scaled = np.array([x1_scaled, y1_scaled, x2_scaled, y2_scaled], dtype=np.float32)
+
+                        # Match face to corresponding body and leg pose
+                        best_p = None
+                        best_p_idx = -1
+                        for p_idx, p in enumerate(raw_poses):
+                            if p_idx in matched_pose_indices:
+                                continue
+                            pb = p["body_bbox"]
+                            if (pb[0] - 40 <= cx_scaled <= pb[2] + 40) and (pb[1] - 40 <= cy_scaled <= pb[1] + (pb[3] - pb[1]) * 0.55):
+                                best_p = p
+                                best_p_idx = p_idx
+                                break
+                        
+                        if best_p is not None:
+                            matched_pose_indices.add(best_p_idx)
+                            head_point = best_p["head_point"]
+                            feet_point = best_p["feet_point"]
+                            knees_y = best_p["knees_y"]
+                            ankles_y = best_p["ankles_y"]
+                            body_bbox = best_p["body_bbox"]
+                        else:
+                            # If pose was skipped this frame, look up last known leg offset for close track
+                            last_track_leg = None
+                            for t in self.tracks.values():
+                                tc = t["centroids"][-1]
+                                if abs(tc[0] - cx_scaled) < 80 and abs(tc[1] - cy_scaled) < 80:
+                                    if "current_leg" in t:
+                                        dx = cx_scaled - tc[0]
+                                        dy = cy_scaled - tc[1]
+                                        last_track_leg = (int(t["current_leg"][0] + dx), int(t["current_leg"][1] + dy))
+                                        knees_y = (t.get("knees_y") or (cy_scaled + 80)) + dy
+                                        ankles_y = float(last_track_leg[1])
+                                        break
+                            if last_track_leg is not None:
+                                head_point = (cx_scaled, cy_scaled)
+                                feet_point = last_track_leg
+                                face_h = max(y2_scaled - y1_scaled, 25)
+                                body_bbox = [x1_scaled - face_h, y1_scaled, x2_scaled + face_h, feet_point[1]]
+                            else:
+                                # Anthropometric estimation if pose partially obscured
+                                face_h = max(y2_scaled - y1_scaled, 25)
+                                est_h = min(h - y1_scaled, int(face_h * 6.8))
+                                feet_point = (cx_scaled, min(h, y1_scaled + est_h))
+                                head_point = (cx_scaled, cy_scaled)
+                                knees_y = y1_scaled + est_h * 0.60
+                                ankles_y = float(feet_point[1])
+                                body_bbox = [x1_scaled - face_h, y1_scaled, x2_scaled + face_h, feet_point[1]]
 
                         # ── Exclusion Zone (ROI Masking) ──────────────────────────
                         roi_ignored = False
@@ -386,6 +572,11 @@ class CCTVStreamProcessor(threading.Thread):
                         detections.append({
                             "bbox": bbox_scaled,
                             "centroid": (cx_scaled, cy_scaled),
+                            "head_point": head_point,
+                            "feet_point": feet_point,
+                            "knees_y": knees_y,
+                            "ankles_y": ankles_y,
+                            "body_bbox": body_bbox,
                             "emp_id": None,
                             "confidence": 0.0,
                             "best_match": None,
@@ -394,8 +585,46 @@ class CCTVStreamProcessor(threading.Thread):
                             "roi_ignored": roi_ignored,
                             "ring_idx": ring_ref_idx,
                             "face_obj": face,
-                            "enhanced_frame": enhanced,
+                            "enhanced_frame": proc_frame,
                         })
+
+                    # Handle walking people whose face was missed on this frame (looking down/away)
+                    # but whose body/legs are actively walking across the threshold
+                    if len(self.tracks) > 0 and len(raw_poses) > len(matched_pose_indices):
+                        for p_idx, p in enumerate(raw_poses):
+                            if p_idx in matched_pose_indices:
+                                continue
+                            pb = p["body_bbox"]
+                            feet_pt = p["feet_point"]
+                            for tid, t in self.tracks.items():
+                                last_leg = t.get("current_leg", t["centroids"][-1])
+                                dist = ((feet_pt[0] - last_leg[0])**2 + (feet_pt[1] - last_leg[1])**2)**0.5
+                                if dist < 120.0:
+                                    est_w = pb[2] - pb[0]
+                                    syn_fx1 = int(p["head_point"][0] - est_w * 0.25)
+                                    syn_fy1 = int(pb[1])
+                                    syn_fx2 = int(p["head_point"][0] + est_w * 0.25)
+                                    syn_fy2 = int(pb[1] + (pb[3] - pb[1]) * 0.25)
+                                    detections.append({
+                                        "bbox": np.array([syn_fx1, syn_fy1, syn_fx2, syn_fy2], dtype=np.float32),
+                                        "centroid": (int(p["head_point"][0]), int(p["head_point"][1])),
+                                        "head_point": p["head_point"],
+                                        "feet_point": p["feet_point"],
+                                        "knees_y": p["knees_y"],
+                                        "ankles_y": p["ankles_y"],
+                                        "body_bbox": p["body_bbox"],
+                                        "emp_id": t.get("best_emp_id"),
+                                        "confidence": t.get("best_confidence", 0.0),
+                                        "best_match": t.get("best_emp_id"),
+                                        "best_score": t.get("best_confidence", 0.0),
+                                        "liveness": True,
+                                        "roi_ignored": False,
+                                        "ring_idx": ring_ref_idx,
+                                        "face_obj": None,
+                                        "enhanced_frame": proc_frame,
+                                    })
+                                    matched_pose_indices.add(p_idx)
+                                    break
 
                     # Push to queue (non-blocking: drop if tracker hasn't consumed yet)
                     try:
@@ -557,8 +786,8 @@ class CCTVStreamProcessor(threading.Thread):
                 bbox = det["bbox"]
                 w_box = bbox[2] - bbox[0]
                 h_box = bbox[3] - bbox[1]
-                # Filter tiny background noise artifacts (< 45x45 pixels)
-                if w_box < 45 or h_box < 45:
+                # Filter tiny background noise artifacts (< 15x15 pixels)
+                if w_box < 15 or h_box < 15:
                     continue
                 if len(self.tracks) >= MAX_CONCURRENT_TRACKS:
                     logger.warning(f"[{self.name}] Max concurrent tracks ({MAX_CONCURRENT_TRACKS}) reached. Dropping new detection.")
@@ -574,9 +803,9 @@ class CCTVStreamProcessor(threading.Thread):
                 frames_active = self.tracks[tid].get("frames_active", 0)
                 has_emp = bool(self.tracks[tid].get("best_emp_id"))
 
-                # Fast eviction for short noise tracks (< 3 frames) to free slots instantly
-                if not has_emp and frames_active < 3:
-                    max_disappear = 0.8
+                # Allow sufficient time between camera cycles for natural movement across doorways
+                if not has_emp and frames_active < 2:
+                    max_disappear = 4.0
                 else:
                     max_disappear = self.max_disappeared_seconds if has_emp else self.max_disappeared_unknown
 
@@ -622,7 +851,7 @@ class CCTVStreamProcessor(threading.Thread):
         
         logger.info(f"[{self.name}] [Register Track] Attempting track {tid} registration. bbox size: {w_box}x{h_box}, face_obj exists: {face_obj is not None}")
         
-        if face_obj is not None and w_box >= 25 and h_box >= 25:
+        if face_obj is not None and w_box >= 15 and h_box >= 15:
             face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
             if face_obj.embedding is not None and self.model.embeddings_db:
                 embedding = face_obj.embedding / np.linalg.norm(face_obj.embedding)
@@ -661,8 +890,22 @@ class CCTVStreamProcessor(threading.Thread):
         # instead of copying the full frame into each track dictionary.
         ring_ref = det.get("ring_idx", None)
 
+        curr_head = det.get("head_point", det["centroid"])
+        curr_leg = det.get("feet_point", (det["centroid"][0], det["centroid"][1] + 120))
+
         self.tracks[tid] = {
             "centroids": [det["centroid"]],
+            "head_centroids": [curr_head],
+            "leg_centroids": [curr_leg],
+            "current_head": curr_head,
+            "current_leg": curr_leg,
+            "leg_y_start": curr_leg[1],
+            "leg_x_start": curr_leg[0],
+            "track_min_leg_y": curr_leg[1],
+            "track_max_leg_y": curr_leg[1],
+            "body_bboxes": [det.get("body_bbox", det["bbox"])],
+            "knees_y": det.get("knees_y"),
+            "ankles_y": det.get("ankles_y"),
             "bboxes": [det["bbox"]],
             "emp_id": det["emp_id"],
             "confidence": det["confidence"],
@@ -682,10 +925,14 @@ class CCTVStreamProcessor(threading.Thread):
             
             # Best quality tracking variables
             "best_area": area,
-            # best_frame stored as reference into ring buffer; only snapshot-copied at confirm time
-            "best_frame": frame,
+            "best_frame": frame.copy() if frame is not None else None,
             "best_ring_ref": ring_ref,
             "best_bbox": det["bbox"],
+            "best_recognized_frame": frame.copy() if (best_match and best_score >= self.threshold and frame is not None) else None,
+            "best_recognized_bbox": det["bbox"] if (best_match and best_score >= self.threshold) else None,
+            "best_confidence_max": best_score if (best_match and best_score >= self.threshold) else 0.0,
+            "best_recognized_time": now if (best_match and best_score >= self.threshold) else None,
+            "best_frame_time": now,
             "best_emp_id": best_match if best_score >= self.threshold else None,
             "best_confidence": best_score if best_score >= self.threshold else 0.0,
             "confirmed": False,
@@ -788,103 +1035,185 @@ class CCTVStreamProcessor(threading.Thread):
 
     def check_fallback_trajectory(self, tid, frame):
         """Fallback: confirm a crossing if the person showed clear directional movement
-        within the door zone, using their original start coordinate to support partial tracks."""
+        within the designated door zone, using their original start coordinate to support partial tracks."""
         track = self.tracks[tid]
-        if len(track["centroids"]) < 2:
+        has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+        if len(track["centroids"]) < 2 and not has_emp:
             return
 
         h, w = frame.shape[:2] if frame is not None else (720, 1280)
         is_gate1_entry = self.name.lower() == 'gate 1 entry'
-        is_gate1_exit = self.name.lower() == 'gate 1 exit'
+        is_gate1_exit  = self.name.lower() == 'gate 1 exit'
+        is_gate2_entry = self.name.lower() == 'gate 2 entry'
+        is_gate2_exit  = self.name.lower() == 'gate 2 exit'
         is_gate3_entry = self.name.lower() == 'gate 3 entry'
-        is_entry_cam = 'entrance' in self.name.lower() or 'entry' in self.name.lower() or self.event_type == 'entry'
-        is_exit_cam = 'exit' in self.name.lower() or self.event_type == 'exit'
+        is_gate3_exit  = self.name.lower() == 'gate 3 exit'
 
         y_start = track.get("y_start_original", track["centroids"][0][1])
         y_end = track["centroids"][-1][1]
         x_end = track["centroids"][-1][0]
-        x_start = track["centroids"][0][0]
-        net_displacement = abs(y_end - y_start)
+        x_start = track.get("x_start_original", track["centroids"][0][0])
 
-        # Gate 1 Entry / Gate 3 Entry custom trajectory fallbacks
-        if is_gate1_entry or is_gate3_entry:
-            best_emp = track.get("best_emp_id")
-            
-            if is_gate1_entry:
-                door_y_limit = int(h * 0.44)
-                in_door_corridor = (0.35 * w <= x_start <= 0.58 * w)
-                spanned_door = (y_start <= door_y_limit + 15) and (y_end >= door_y_limit + 25) and in_door_corridor
-                in_door_zone = spanned_door
-            else:  # is_gate3_entry
-                x1, y1 = int(w * 0.05), int(h * 0.65)
-                x2, y2 = int(w * 0.95), int(h * 0.99)
-                def get_sloped_y(x):
-                    if x <= x1: return y1
-                    if x >= x2: return y2
-                    return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
-                
-                spanned_door = (y_start <= get_sloped_y(x_start) + 25) and (y_end >= get_sloped_y(x_end) + 30)
-                in_door_zone = spanned_door
-                
-            if in_door_zone:
-                track["crossed"] = True
-                track["crossing_time"] = time.time()
-                track["crossing_point"] = (int(x_end), int(door_y_limit if is_gate1_entry else get_sloped_y(x_end)))
-                track["crossing_direction"] = "entry"
-                logger.info(f"[{self.name}] [Fallback Path] Confirmed motion via trajectory fallback: entry (y_start={y_start:.0f} -> y_end={y_end:.0f})")
-                if frame is not None:
-                    last_bbox = track["bboxes"][-1]
-                    area = (last_bbox[2] - last_bbox[0]) * (last_bbox[3] - last_bbox[1])
-                    track["best_area"] = area
-                    track["best_frame"] = frame
-                    track["best_bbox"] = last_bbox
-            return
-
-        if track["frames_active"] < 2:  # Relaxed to 2 frames to capture fast-moving group crossings
-            return
-
-        # Full wide-angle width coverage across all gates
-        y_line = int(h * 0.55) if is_gate1_exit else self.get_y_line(h)
-        x_left = 0
-        x_right = w
-
-        if not y_line:
-            return
-
-        best_emp = track.get("best_emp_id")
-        in_door_zone = True
+        leg_y_start = track.get("leg_y_start", y_start + 120)
+        leg_x_start = track.get("leg_x_start", x_start)
+        curr_leg = track.get("current_leg", (x_end, y_end + 120))
+        curr_leg_x, leg_y_end = curr_leg
 
         crossed = False
-        crossing_point = (int(x_end), y_line)
+        crossing_point = (int(x_end), int(y_end))
         crossing_dir = ""
+        net_displacement = abs(y_end - y_start)
+        in_door_zone = False
 
-        if in_door_zone:
-            # Physical Downward crossing (y increases): starting above/near line, ending clearly below line
-            if y_start <= y_line + 20 and y_end >= y_line + 40:
-                crossing_dir = "entry" if is_entry_cam else "exit"
+        # 1. Gate 1 Entry
+        if is_gate1_entry:
+            door_y = int(h * 0.44)
+            door_head = int(h * 0.35)
+            in_corridor = (0.30 * w <= curr_leg_x <= 0.65 * w) or (0.30 * w <= x_end <= 0.65 * w)
+            if in_corridor:
+                if (y_start <= door_head + 35 and y_end >= door_head + 15) or (leg_y_start <= door_y + 35 and leg_y_end >= door_y + 15):
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), door_y)
+                elif (y_start >= door_head + 35 and y_end <= door_head - 15) or (leg_y_start >= door_y + 35 and leg_y_end <= door_y - 15):
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), door_y)
+                elif has_emp and (leg_y_end >= door_y - 35 or y_end >= door_head - 25):
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), door_y)
+
+        # 2. Gate 1 Exit
+        elif is_gate1_exit:
+            threshold_y = int(h * 0.55)
+            threshold_head = int(h * 0.38)
+            in_corridor = (0.10 * w <= curr_leg_x <= 0.52 * w) or (0.10 * w <= x_end <= 0.52 * w)
+            if in_corridor:
+                if (y_start <= threshold_head + 30 and y_end >= threshold_head + 15) or (leg_y_start <= threshold_y and leg_y_end >= threshold_y + 15):
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+                elif (y_start >= threshold_head + 20 and y_end <= threshold_head - 15) or (leg_y_start >= threshold_y + 20 and leg_y_end <= threshold_y - 15):
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+                elif has_emp and (leg_y_end >= threshold_y - 45 or y_end >= threshold_head - 30):
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+
+        # 3. Gate 2 Entry
+        elif is_gate2_entry:
+            threshold_y = int(h * 0.65)
+            threshold_head = int(h * 0.38)
+            in_corridor = (0.28 * w <= curr_leg_x <= 0.76 * w) or (0.28 * w <= x_end <= 0.76 * w)
+            if in_corridor:
+                if (y_start <= threshold_head and y_end >= threshold_head - 20) or (leg_y_start <= threshold_y + 15 and leg_y_end >= threshold_y - 30):
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+                elif (y_start >= threshold_head + 20 and y_end <= threshold_head - 15) or (leg_y_start >= threshold_y + 20 and leg_y_end <= threshold_y - 15):
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+                elif has_emp and (leg_y_end >= threshold_y - 50 or y_end >= threshold_head - 35):
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+
+        # 4. Gate 2 Exit
+        elif is_gate2_exit:
+            threshold_y = int(h * 0.68)
+            threshold_head = int(h * 0.40)
+            in_corridor = (0.26 * w <= curr_leg_x <= 0.60 * w) or (0.26 * w <= x_end <= 0.60 * w)
+            if in_corridor:
+                if (y_start <= threshold_head and y_end >= threshold_head - 20) or (leg_y_start <= threshold_y + 15 and leg_y_end >= threshold_y - 30):
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+                elif (y_start >= threshold_head + 20 and y_end <= threshold_head - 15) or (leg_y_start >= threshold_y + 20 and leg_y_end <= threshold_y - 15):
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+                elif has_emp and (leg_y_end >= threshold_y - 50 or y_end >= threshold_head - 35):
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), threshold_y)
+
+        # 5. Gate 3 Entry
+        elif is_gate3_entry:
+            p1x, p1y = 0.36 * w, 0.71 * h
+            p2x, p2y = 0.88 * w, 0.98 * h
+            dx = p2x - p1x
+            dy = p2y - p1y
+            length = max((dx**2 + dy**2)**0.5, 1.0)
+            d_start = (dx * (leg_y_start - p1y) - dy * (leg_x_start - p1x)) / length
+            d_end = (dx * (leg_y_end - p1y) - dy * (curr_leg_x - p1x)) / length
+            in_corridor = (0.22 * w <= curr_leg_x <= 0.95 * w) or (0.22 * w <= x_end <= 0.95 * w)
+            if in_corridor:
+                if d_start <= -10 and d_end >= +10:
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+                elif d_start >= +15 and d_end <= -10:
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+                elif has_emp and d_end >= -30:
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+
+        # 6. Gate 3 Exit
+        elif is_gate3_exit:
+            q1x, q1y = 0.22 * w, 0.77 * h
+            q2x, q2y = 0.58 * w, 0.63 * h
+            dx = q2x - q1x
+            dy = q2y - q1y
+            length = max((dx**2 + dy**2)**0.5, 1.0)
+            d_start = (dx * (leg_y_start - q1y) - dy * (leg_x_start - q1x)) / length
+            d_end = (dx * (leg_y_end - q1y) - dy * (curr_leg_x - q1x)) / length
+            in_corridor = (0.15 * w <= curr_leg_x <= 0.65 * w) or (0.15 * w <= x_end <= 0.65 * w)
+            if in_corridor:
+                if d_start <= -10 and d_end >= +10:
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+                elif d_start >= +15 and d_end <= -10:
+                    crossed = True
+                    crossing_dir = "entry"
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+                elif has_emp and d_end >= -30:
+                    crossed = True
+                    crossing_dir = "exit"
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+
+        else:
+            y_line = self.get_y_line(h) or int(h * 0.50)
+            if (y_start <= y_line + 40 and y_end >= y_line + 10) or (leg_y_start <= y_line + 40 and leg_y_end >= y_line + 10):
+                crossing_dir = "entry" if ('entry' in self.name.lower() or self.event_type == 'entry') else "exit"
                 crossed = True
-            # Physical Upward crossing (y decreases): starting below/near line, ending clearly above line
-            elif y_start >= y_line - 20 and y_end <= y_line - 40:
-                crossing_dir = "exit" if is_entry_cam else "entry"
+            elif (y_start >= y_line - 40 and y_end <= y_line - 10) or (leg_y_start >= y_line - 40 and leg_y_end <= y_line - 10):
+                crossing_dir = "exit" if ('entry' in self.name.lower() or self.event_type == 'entry') else "entry"
                 crossed = True
 
         if crossed:
             track["crossed"] = True
             track["crossing_time"] = time.time()
             track["crossing_point"] = crossing_point
+            if self.invert_direction and crossing_dir in ["entry", "exit"]:
+                crossing_dir = "exit" if crossing_dir == "entry" else "entry"
             track["crossing_direction"] = crossing_dir
-            logger.info(f"[{self.name}] [Fallback Path] Confirmed motion: {crossing_dir} (y_start={y_start:.0f} -> y_end={y_end:.0f}, y_line={y_line})")
-            if frame is not None:
-                last_bbox = track["bboxes"][-1]
+            logger.info(f"[{self.name}] [Fallback Path] Confirmed motion: {crossing_dir} (y_start={y_start:.0f} -> y_end={y_end:.0f}, leg_y={leg_y_end:.0f})")
+            if frame is not None and track.get("best_frame") is None and track.get("best_recognized_frame") is None:
+                last_bbox = track["bboxes"][-1] if track.get("bboxes") else [int(x_end-25), int(y_end-35), int(x_end+25), int(y_end+35)]
                 area = (last_bbox[2] - last_bbox[0]) * (last_bbox[3] - last_bbox[1])
                 track["best_area"] = area
-                track["best_frame"] = frame
+                track["best_frame"] = frame.copy()
                 track["best_bbox"] = last_bbox
         else:
-            if best_emp:
-                logger.info(f"[{self.name}] [Fallback Path] Skipped recognized emp {best_emp}: in_door_zone={in_door_zone} (x_end={x_end:.0f}, bounds=[{x_left-150}, {x_right+150}]), net_displacement={net_displacement:.0f} (y_start={y_start:.0f} -> y_end={y_end:.0f})")
-            else:
-                logger.debug(f"[{self.name}] [Fallback Path] Skipped: in_door_zone={in_door_zone}, net_displacement={net_displacement:.0f}")
+            logger.debug(f"[{self.name}] [Fallback Path] Skipped uncrossed track: in_door_zone={in_door_zone}, net_displacement={net_displacement:.0f}")
 
     def update_track(self, tid, det, now, frame):
         track = self.tracks[tid]
@@ -894,6 +1223,36 @@ class CCTVStreamProcessor(threading.Thread):
         track["centroids"].append(curr_centroid)
         track["bboxes"].append(det["bbox"])
         track["frames_active"] += 1
+
+        curr_head = det.get("head_point", curr_centroid)
+        curr_leg = det.get("feet_point", (curr_centroid[0], curr_centroid[1] + 120))
+
+        if "head_centroids" not in track:
+            track["head_centroids"] = [curr_head]
+        else:
+            track["head_centroids"].append(curr_head)
+            if len(track["head_centroids"]) > 25:
+                track["head_centroids"].pop(0)
+
+        if "leg_centroids" not in track:
+            track["leg_centroids"] = [curr_leg]
+        else:
+            track["leg_centroids"].append(curr_leg)
+            if len(track["leg_centroids"]) > 25:
+                track["leg_centroids"].pop(0)
+
+        track["current_head"] = curr_head
+        track["current_leg"] = curr_leg
+        track["track_min_leg_y"] = min(track.get("track_min_leg_y", curr_leg[1]), curr_leg[1])
+        track["track_max_leg_y"] = max(track.get("track_max_leg_y", curr_leg[1]), curr_leg[1])
+        track["knees_y"] = det.get("knees_y")
+        track["ankles_y"] = det.get("ankles_y")
+        if det.get("body_bbox"):
+            if "body_bboxes" not in track:
+                track["body_bboxes"] = []
+            track["body_bboxes"].append(det["body_bbox"])
+            if len(track["body_bboxes"]) > 25:
+                track["body_bboxes"].pop(0)
         
         # Calculate time gap before updating last_seen_time
         dt = now - track["last_seen_time"]
@@ -945,7 +1304,7 @@ class CCTVStreamProcessor(threading.Thread):
             is_check_frame = (track["frames_active"] % 10 == 0)
             should_recognize = (votes_count < 5 and track["rec_attempts"] < 8) or is_check_frame
             
-            if should_recognize and w_box >= 25 and h_box >= 25:
+            if should_recognize and w_box >= 15 and h_box >= 15:
                 track["rec_attempts"] += 1
                 logger.info(f"[{self.name}] [Update Track] Track {tid} (frame {track['frames_active']}): Running recognition. bbox size: {w_box}x{h_box}")
                 face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
@@ -1009,59 +1368,16 @@ class CCTVStreamProcessor(threading.Thread):
                     logger.info(f"[{self.name}] [Path Track] Confirming expired/switched track {tid} for {current_best} (direction: {crossing_dir_val}, final position: {curr_y_val})")
                     self.confirm_attendance_event(tid, track.get("best_frame", frame))
                 
-                # 2. Reset the track history and parameters for the new person
-                track["face_matches"] = {}
-                track["emp_confidences"] = {}
-                track["best_emp_id"] = None
-                track["best_confidence"] = 0.0
-                track["rec_attempts"] = 0 # Reset attempts so it will run 8 new attempts for the new person
-                track["centroids"] = [curr_centroid] # Keep only the current centroid
-                track["bboxes"] = [det["bbox"]] # Keep only the current bbox
-                track["track_min_y"] = curr_centroid[1]
-                track["track_max_y"] = curr_centroid[1]
-                track["track_min_x"] = curr_centroid[0]
-                track["track_max_x"] = curr_centroid[0]
-                track["crossed"] = False
-                track["confirmed"] = False
-        else:
-            # Handles recognized employee -> unrecognized/unknown switch
-            if current_best and face_obj is not None and face_obj.embedding is not None:
-                emp_emb = self.model.embeddings_db.get(current_best)
-                if emp_emb is not None:
-                    det_emb = face_obj.embedding / np.linalg.norm(face_obj.embedding)
-                    similarity = float(np.dot(emp_emb, det_emb))
-                    logger.info(f"[{self.name}] Track {tid} similarity to current resolved identity {current_best}: {similarity:.3f}")
-                    if similarity < 0.22:
-                        logger.info(f"[{self.name}] Target switch to unknown detected in track {tid} (similarity {similarity:.3f} < 0.22)")
-                        
-                        # 1. If the previous person has already crossed, confirm their attendance immediately!
-                        if track.get("crossed") and not track.get("confirmed"):
-                            track["confirmed"] = True
-                            crossing_dir_val = track.get("crossing_direction")
-                            curr_y_val = track["centroids"][-1][1]
-                            logger.info(f"[{self.name}] [Path Track] Confirming expired/switched track {tid} for {current_best} (direction: {crossing_dir_val}, final position: {curr_y_val})")
-                            self.confirm_attendance_event(tid, track.get("best_frame", frame))
-                        
-                        # 2. Reset the track history and parameters for the unknown person
-                        track["face_matches"] = {}
-                        track["emp_confidences"] = {}
-                        track["best_emp_id"] = None
-                        track["best_confidence"] = 0.0
-                        track["rec_attempts"] = 0
-                        track["centroids"] = [curr_centroid]
-                        track["bboxes"] = [det["bbox"]]
-                        track["track_min_y"] = curr_centroid[1]
-                        track["track_max_y"] = curr_centroid[1]
-                        track["track_min_x"] = curr_centroid[0]
-                        track["track_max_x"] = curr_centroid[0]
-                        track["crossed"] = False
-                        track["confirmed"] = False
-
-            if "face_matches" not in track:
-                track["face_matches"] = {}
-            if "emp_confidences" not in track:
-                track["emp_confidences"] = {}
-                
+                # 2. Spawn a fresh, dedicated track for the newly detected person so they are tracked
+                # and evaluated for attendance independently without corrupting or inheriting the previous person's track!
+                self.register_track(det, now, frame)
+                return
+        if "face_matches" not in track:
+            track["face_matches"] = {}
+        if "emp_confidences" not in track:
+            track["emp_confidences"] = {}
+            
+        if best_match_resolved and best_score_resolved >= self.threshold:
             track["face_matches"][best_match_resolved] = track["face_matches"].get(best_match_resolved, 0) + 1
             track["emp_confidences"][best_match_resolved] = max(track["emp_confidences"].get(best_match_resolved, 0.0), best_score_resolved)
             
@@ -1083,6 +1399,14 @@ class CCTVStreamProcessor(threading.Thread):
             
             track["best_emp_id"] = best_emp
             track["best_confidence"] = best_conf
+            if frame is not None and (track.get("best_recognized_frame") is None or best_conf >= track.get("best_confidence_max", 0.0)):
+                track["best_recognized_frame"] = frame.copy()
+                track["best_recognized_bbox"] = det["bbox"]
+                track["best_frame"] = frame.copy()
+                track["best_bbox"] = det["bbox"]
+                track["best_confidence_max"] = best_conf
+                track["best_recognized_time"] = now
+                track["best_frame_time"] = now
         
         if det["liveness"]:
             track["liveness_passed"] = True
@@ -1121,102 +1445,239 @@ class CCTVStreamProcessor(threading.Thread):
         h, w = frame.shape[:2] if frame is not None else (720, 1280)
         is_entry_cam = 'entrance' in self.name.lower() or 'entry' in self.name.lower() or self.event_type == 'entry'
         is_exit_cam = 'exit' in self.name.lower() or self.event_type == 'exit'
+        is_gate1_entry = self.name.lower() == 'gate 1 entry'
+        is_gate1_exit  = self.name.lower() == 'gate 1 exit'
+        is_gate2_entry = self.name.lower() == 'gate 2 entry'
+        is_gate2_exit  = self.name.lower() == 'gate 2 exit'
+        is_gate3_entry = self.name.lower() == 'gate 3 entry'
+        is_gate3_exit  = self.name.lower() == 'gate 3 exit'
 
-        x_start, y_start = track["centroids"][0]
+        x_start = track.get("x_start_original", track["centroids"][0][0])
+        y_start = track.get("y_start_original", track["centroids"][0][1])
         prev_x, prev_y = prev_centroid
         curr_x, curr_y = curr_centroid
+
+        # Retrieve simultaneous head and leg/feet trajectory coordinates
+        curr_leg = track.get("current_leg", (curr_x, curr_y + 120))
+        curr_leg_x, curr_leg_y = curr_leg
+        prev_leg = track["leg_centroids"][-2] if len(track.get("leg_centroids", [])) >= 2 else (prev_x, prev_y + 120)
+        prev_leg_x, prev_leg_y = prev_leg
+        leg_y_start = track.get("leg_y_start", track.get("leg_centroids", [(x_start, y_start + 120)])[0][1])
+        leg_x_start = track.get("leg_x_start", track.get("leg_centroids", [(x_start, y_start + 120)])[0][0])
+        track_min_leg_y = track.get("track_min_leg_y", curr_leg_y)
+        track_max_leg_y = track.get("track_max_leg_y", curr_leg_y)
 
         if not track.get("crossed", False):
             crossed = False
             crossing_point = None
             crossing_dir = ""
 
-            is_gate1_entry = self.name.lower() == 'gate 1 entry'
-            is_gate1_exit = self.name.lower() == 'gate 1 exit'
-            is_gate3_entry = self.name.lower() == 'gate 3 entry'
-            is_gate3_exit = self.name.lower() == 'gate 3 exit'
-
+            # ── 1. GATE 1 ENTRY (Overhead Inside Ceiling Camera looking at Glass Door) ──
             if is_gate1_entry:
-                door_y_limit = int(h * 0.44)
-                track_min_y = track.get("track_min_y", curr_y)
-                track_max_y = track.get("track_max_y", curr_y)
-                y_traj_start = track.get("y_start_original", track["centroids"][0][1])
+                door_y = int(h * 0.44)
+                door_head = int(h * 0.35)
+                # Doorway corridor: X in [0.30*W, 0.65*W] (filters out seated receptionist on left X < 0.30)
+                in_corridor = (0.30 * w <= curr_leg_x <= 0.65 * w) or (0.30 * w <= curr_x <= 0.65 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    # Entry: starts outside/at door and moves into office tiles
+                    head_entry = (y_start <= door_head + 35 and curr_y >= door_head + 15 and (curr_y - y_start >= 15))
+                    leg_entry  = (leg_y_start <= door_y + 35 and curr_leg_y >= door_y + 15 and (curr_leg_y - leg_y_start >= 15))
+                    # Exit: starts inside office tiles and moves toward glass door
+                    head_exit  = (y_start >= door_head + 35 and curr_y <= door_head - 15 and (y_start - curr_y >= 20))
+                    leg_exit   = (leg_y_start >= door_y + 35 and curr_leg_y <= door_y - 15 and (leg_y_start - curr_leg_y >= 20))
 
-                if track["frames_active"] >= 2:
-                    if y_traj_start <= door_y_limit + 80 and curr_y >= door_y_limit + 15 and (track_max_y > y_traj_start + 15):
+                    has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+                    group_entry = has_emp and (curr_leg_y >= door_y - 25 or curr_y >= door_head - 20)
+                    
+                    if head_entry or leg_entry or group_entry:
                         crossed = True
                         crossing_dir = "entry"
-                        crossing_point = (int(curr_x), door_y_limit)
-                    elif y_traj_start > door_y_limit + 40 and track_min_y <= door_y_limit + 80:
+                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), door_y)
+                        logger.info(f"[{self.name}] [Motion Track] Entry triggered by {'GROUP' if group_entry and not (head_entry or leg_entry) else ('LEG' if leg_entry else 'HEAD')} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, door={door_y})")
+                    elif head_exit or leg_exit:
                         crossed = True
                         crossing_dir = "exit"
-                        crossing_point = (int(curr_x), door_y_limit)
+                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), door_y)
+                        logger.info(f"[{self.name}] [Motion Track] Exit triggered by {'LEG' if leg_exit else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, door={door_y})")
 
+            # ── 2. GATE 1 EXIT (Exterior Eye-Level Camera looking at Glass Door & Rubber Mat) ──
             elif is_gate1_exit:
-                crossing_line_y = int(h * 0.55)
-                track_min_y = track.get("track_min_y", curr_y)
-                track_max_y = track.get("track_max_y", curr_y)
-                y_traj_start = track.get("y_start_original", track["centroids"][0][1])
+                threshold_y = int(h * 0.55)
+                threshold_head = int(h * 0.38)
+                # Doorway portal: X in [0.10*W, 0.52*W]
+                in_corridor = (0.10 * w <= curr_leg_x <= 0.52 * w) or (0.10 * w <= curr_x <= 0.52 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    # Exit: emerges from inside glass door onto outside rubber mat (moves downwards +vy)
+                    head_exit = (y_start <= threshold_head + 30 and curr_y >= threshold_head + 15 and (curr_y - y_start >= 15))
+                    leg_exit  = (leg_y_start <= threshold_y + 30 and curr_leg_y >= threshold_y + 15 and (curr_leg_y - leg_y_start >= 15))
+                    # Entry: steps from outside rubber mat into glass door (moves upwards -vy)
+                    head_entry = (y_start >= threshold_head + 30 and curr_y <= threshold_head - 20 and (y_start - curr_y >= 20))
+                    leg_entry  = (leg_y_start >= threshold_y + 30 and curr_leg_y <= threshold_y - 20 and (leg_y_start - curr_leg_y >= 20))
 
-                if track["frames_active"] >= 2:
-                    if y_traj_start <= crossing_line_y + 120 and curr_y >= crossing_line_y + 15 and (track_max_y > y_traj_start + 15):
+                    has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+                    group_exit = has_emp and (curr_leg_y >= threshold_y - 40 or curr_y >= threshold_head - 25)
+
+                    if head_exit or leg_exit or group_exit:
                         crossed = True
                         crossing_dir = "exit"
-                        crossing_point = (int(curr_x), crossing_line_y)
-                    elif y_traj_start > crossing_line_y + 30 and track_min_y <= crossing_line_y + 80:
+                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), threshold_y)
+                        logger.info(f"[{self.name}] [Motion Track] Exit triggered by {'GROUP' if group_exit and not (head_exit or leg_exit) else ('LEG' if leg_exit else 'HEAD')} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
+                    elif head_entry or leg_entry:
                         crossed = True
                         crossing_dir = "entry"
-                        crossing_point = (int(curr_x), crossing_line_y)
+                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), threshold_y)
+                        logger.info(f"[{self.name}] [Motion Track] Entry triggered by {'LEG' if leg_entry else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
 
+            # ── 3. GATE 2 ENTRY (Interior Eye-Level Camera looking out to Motorbike Parking) ──
+            elif is_gate2_entry:
+                threshold_y = int(h * 0.65)  # Threshold line right at green doormat
+                threshold_head = int(h * 0.38) # Head threshold for standing adult entering
+                # Doorway corridor: X in [0.28*W, 0.76*W] (filters out workbench grinder on left X < 0.28)
+                in_corridor = (0.28 * w <= curr_leg_x <= 0.76 * w) or (0.28 * w <= curr_x <= 0.76 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    # Head entry: head moves forward/downwards into the workshop
+                    head_entry = (curr_y >= threshold_head - 20 and (curr_y - y_start >= 15 or y_start <= threshold_head + 10))
+                    # Leg entry: feet step onto or past green doormat
+                    leg_entry  = (curr_leg_y >= threshold_y - 30 and (curr_leg_y - leg_y_start >= 15 or leg_y_start <= threshold_y + 20))
+                    # Exit: walks from inside green mat out into motorbike parking (-vy)
+                    head_exit  = (y_start >= threshold_head + 20 and curr_y <= threshold_head - 20 and (y_start - curr_y >= 25))
+                    leg_exit   = (leg_y_start >= threshold_y + 20 and curr_leg_y <= threshold_y - 20 and (leg_y_start - curr_leg_y >= 25))
+
+                    has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+                    # Group entry: recognized employee entering behind someone onto green mat
+                    group_entry = has_emp and (curr_leg_y >= threshold_y - 40 or curr_y >= threshold_head - 25)
+
+                    if head_entry or leg_entry or group_entry:
+                        crossed = True
+                        crossing_dir = "entry"
+                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), threshold_y)
+                        logger.info(f"[{self.name}] [Motion Track] Entry triggered by {'GROUP' if group_entry and not (head_entry or leg_entry) else ('LEG' if leg_entry else 'HEAD')} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
+                    elif head_exit or leg_exit:
+                        crossed = True
+                        crossing_dir = "exit"
+                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), threshold_y)
+                        logger.info(f"[{self.name}] [Motion Track] Exit triggered by {'LEG' if leg_exit else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
+
+            # ── 4. GATE 2 EXIT (Exterior Eye-Level Camera looking into Workshop Door) ──
+            elif is_gate2_exit:
+                threshold_y = int(h * 0.68)  # Step threshold from workshop to exterior paving
+                threshold_head = int(h * 0.40) # Head threshold for standing adult exiting
+                # Doorway opening: X in [0.26*W, 0.60*W] (filters out parked motorcycles on sides)
+                in_corridor = (0.26 * w <= curr_leg_x <= 0.60 * w) or (0.26 * w <= curr_x <= 0.60 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    # Exit: walks from inside workshop out onto exterior paving blocks (+vy)
+                    head_exit = (curr_y >= threshold_head - 20 and (curr_y - y_start >= 15 or y_start <= threshold_head + 10))
+                    leg_exit  = (curr_leg_y >= threshold_y - 30 and (curr_leg_y - leg_y_start >= 15 or leg_y_start <= threshold_y + 20))
+                    # Entry: walks from exterior paving blocks into workshop (-vy)
+                    head_entry = (y_start >= threshold_head + 20 and curr_y <= threshold_head - 20 and (y_start - curr_y >= 25))
+                    leg_entry  = (leg_y_start >= threshold_y + 20 and curr_leg_y <= threshold_y - 20 and (leg_y_start - curr_leg_y >= 25))
+
+                    has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+                    # Group exit: recognized employee stepping out behind someone onto paving blocks
+                    group_exit = has_emp and (curr_leg_y >= threshold_y - 40 or curr_y >= threshold_head - 25)
+
+                    if head_exit or leg_exit or group_exit:
+                        crossed = True
+                        crossing_dir = "exit"
+                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), threshold_y)
+                        logger.info(f"[{self.name}] [Motion Track] Exit triggered by {'GROUP' if group_exit and not (head_exit or leg_exit) else ('LEG' if leg_exit else 'HEAD')} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
+                    elif head_entry or leg_entry:
+                        crossed = True
+                        crossing_dir = "entry"
+                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), threshold_y)
+                        logger.info(f"[{self.name}] [Motion Track] Entry triggered by {'LEG' if leg_entry else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
+
+            # ── 5. GATE 3 ENTRY (Warehouse Ceiling Corner Camera with Slanted Guide Rail) ──
             elif is_gate3_entry:
-                x1, y1 = int(w * 0.05), int(h * 0.65)
-                x2, y2 = int(w * 0.95), int(h * 0.99)
-                def get_sloped_y(x):
-                    if x <= x1: return y1
-                    if x >= x2: return y2
-                    return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
+                p1x, p1y = 0.36 * w, 0.71 * h
+                p2x, p2y = 0.88 * w, 0.98 * h
+                dx_line = p2x - p1x
+                dy_line = p2y - p1y
+                line_len = max((dx_line**2 + dy_line**2)**0.5, 1.0)
                 
-                prev_line_y = get_sloped_y(prev_x)
-                curr_line_y = get_sloped_y(curr_x)
-                
-                if prev_y <= prev_line_y and curr_y > curr_line_y:
-                    crossed = True
-                    crossing_dir = "entry"
-                    crossing_point = (int(curr_x), int(curr_line_y))
-                elif prev_y >= prev_line_y and curr_y < curr_line_y:
-                    crossed = True
-                    crossing_dir = "exit"
-                    crossing_point = (int(curr_x), int(curr_line_y))
-            elif is_gate3_exit:
-                x1, y1 = int(w * 0.05), int(h * 0.77)
-                x2, y2 = int(w * 0.95), int(h * 0.63)
-                def get_sloped_y(x):
-                    if x <= x1: return y1
-                    if x >= x2: return y2
-                    return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
-                
-                prev_line_y = get_sloped_y(prev_x)
-                curr_line_y = get_sloped_y(curr_x)
-                
-                if prev_y <= prev_line_y and curr_y > curr_line_y:
-                    crossed = True
-                    crossing_dir = "exit"
-                    crossing_point = (int(curr_x), int(curr_line_y))
-            else:
-                # Gate 2 (full wide-angle line crossing)
-                y_line = self.get_y_line(h)
+                # Signed orthogonal distance formula: d < 0 = outside yard; d > 0 = inside factory
+                def _dist_g3_entry(pt_x, pt_y):
+                    return (dx_line * (pt_y - p1y) - dy_line * (pt_x - p1x)) / line_len
 
-                if prev_y <= y_line < curr_y:
-                    dy = curr_y - prev_y
-                    x_intersect = prev_x + (curr_x - prev_x) * (y_line - prev_y) / dy if dy > 0 else curr_x
+                in_corridor = (0.22 * w <= curr_leg_x <= 0.95 * w) or (0.22 * w <= curr_x <= 0.95 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    d_head_start = _dist_g3_entry(x_start, y_start)
+                    d_head_curr  = _dist_g3_entry(curr_x, curr_y)
+                    d_leg_start  = _dist_g3_entry(leg_x_start, leg_y_start)
+                    d_leg_curr   = _dist_g3_entry(curr_leg_x, curr_leg_y)
+
+                    head_entry = (d_head_start <= -10 and d_head_curr >= +10 and (d_head_curr - d_head_start >= 15))
+                    leg_entry  = (d_leg_start  <= -10 and d_leg_curr  >= +10 and (d_leg_curr  - d_leg_start  >= 15))
+                    head_exit  = (d_head_start >= +15 and d_head_curr <= -10 and (d_head_start - d_head_curr >= 20))
+                    leg_exit   = (d_leg_start  >= +15 and d_leg_curr  <= -10 and (d_leg_start  - d_leg_curr  >= 20))
+
+                    has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+                    group_entry = has_emp and (d_leg_curr >= -20 or d_head_curr >= -20)
+
+                    if head_entry or leg_entry or group_entry:
+                        crossed = True
+                        crossing_dir = "entry"
+                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), int(curr_leg_y if leg_entry else curr_y))
+                        logger.info(f"[{self.name}] [Motion Track] Entry triggered by {'GROUP' if group_entry and not (head_entry or leg_entry) else ('LEG' if leg_entry else 'HEAD')} (d_start={d_leg_start:.1f} -> d_curr={d_leg_curr:.1f})")
+                    elif head_exit or leg_exit:
+                        crossed = True
+                        crossing_dir = "exit"
+                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), int(curr_leg_y if leg_exit else curr_y))
+                        logger.info(f"[{self.name}] [Motion Track] Exit triggered by {'LEG' if leg_exit else 'HEAD'} (d_start={d_leg_start:.1f} -> d_curr={d_leg_curr:.1f})")
+
+            # ── 6. GATE 3 EXIT (Exterior Eaves Camera with Slanted Guide Rail) ──
+            elif is_gate3_exit:
+                q1x, q1y = 0.22 * w, 0.77 * h
+                q2x, q2y = 0.58 * w, 0.63 * h
+                dx_line = q2x - q1x
+                dy_line = q2y - q1y
+                line_len = max((dx_line**2 + dy_line**2)**0.5, 1.0)
+                
+                # Signed orthogonal distance formula: d < 0 = inside workshop; d > 0 = outside yard
+                def _dist_g3_exit(pt_x, pt_y):
+                    return (dx_line * (pt_y - q1y) - dy_line * (pt_x - q1x)) / line_len
+
+                in_corridor = (0.15 * w <= curr_leg_x <= 0.65 * w) or (0.15 * w <= curr_x <= 0.65 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    d_head_start = _dist_g3_exit(x_start, y_start)
+                    d_head_curr  = _dist_g3_exit(curr_x, curr_y)
+                    d_leg_start  = _dist_g3_exit(leg_x_start, leg_y_start)
+                    d_leg_curr   = _dist_g3_exit(curr_leg_x, curr_leg_y)
+
+                    head_exit = (d_head_start <= -10 and d_head_curr >= +10 and (d_head_curr - d_head_start >= 15))
+                    leg_exit  = (d_leg_start  <= -10 and d_leg_curr  >= +10 and (d_leg_curr  - d_leg_start  >= 15))
+                    head_entry = (d_head_start >= +15 and d_head_curr <= -10 and (d_head_start - d_head_curr >= 20))
+                    leg_entry  = (d_leg_start  >= +15 and d_leg_curr  <= -10 and (d_leg_start  - d_leg_curr  >= 20))
+
+                    has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+                    group_exit = has_emp and (d_leg_curr >= -20 or d_head_curr >= -20)
+
+                    if head_exit or leg_exit or group_exit:
+                        crossed = True
+                        crossing_dir = "exit"
+                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), int(curr_leg_y if leg_exit else curr_y))
+                        logger.info(f"[{self.name}] [Motion Track] Exit triggered by {'GROUP' if group_exit and not (head_exit or leg_exit) else ('LEG' if leg_exit else 'HEAD')} (d_start={d_leg_start:.1f} -> d_curr={d_leg_curr:.1f})")
+                    elif head_entry or leg_entry:
+                        crossed = True
+                        crossing_dir = "entry"
+                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), int(curr_leg_y if leg_entry else curr_y))
+                        logger.info(f"[{self.name}] [Motion Track] Entry triggered by {'LEG' if leg_entry else 'HEAD'} (d_start={d_head_start:.1f} -> d_curr={d_head_curr:.1f})")
+
+            else:
+                # Generic fallback for any additional cameras
+                y_line = self.get_y_line(h) or int(h * 0.50)
+                head_entry = (prev_y <= y_line < curr_y)
+                leg_entry = (prev_leg_y <= y_line < curr_leg_y)
+                head_exit = (prev_y >= y_line > curr_y)
+                leg_exit = (prev_leg_y >= y_line > curr_leg_y)
+
+                if head_entry or leg_entry:
                     crossed = True
-                    crossing_point = (int(x_intersect), y_line)
+                    crossing_point = (int(curr_leg_x if leg_entry else curr_x), y_line)
                     crossing_dir = "entry" if is_entry_cam else "exit"
-                elif prev_y >= y_line > curr_y:
-                    dy = prev_y - curr_y
-                    x_intersect = prev_x + (curr_x - prev_x) * (prev_y - y_line) / dy if dy > 0 else curr_x
+                elif head_exit or leg_exit:
                     crossed = True
-                    crossing_point = (int(x_intersect), y_line)
+                    crossing_point = (int(curr_leg_x if leg_exit else curr_x), y_line)
                     crossing_dir = "exit" if is_entry_cam else "entry"
 
             if crossed:
@@ -1227,7 +1688,7 @@ class CCTVStreamProcessor(threading.Thread):
                     crossing_dir = "exit" if crossing_dir == "entry" else "entry"
                 track["crossing_direction"] = crossing_dir
                 logger.info(f"[{self.name}] [Path Track] Verified crossing at {crossing_point} for track {tid} with direction: {crossing_dir}")
-                # Force update best frame/bbox to the crossing frame to overwrite any stale pre-crossing snapshots
+                # Force update best frame/bbox to the crossing frame
                 if frame is not None:
                     track["best_area"] = area
                     track["best_frame"] = frame
@@ -1237,24 +1698,21 @@ class CCTVStreamProcessor(threading.Thread):
                         track["best_emp_id"] = det.get("best_match")
                         track["best_confidence"] = det.get("best_score")
 
-        # Fast Immediate Crossing Confirmation
-        # Full Movement Hysteresis Validation
-        if track.get("crossed", False) and not track.get("confirmed", False):
-            y_line = self.get_y_line(h)
-            crossing_dir = track.get("crossing_direction")
-            best_emp = track.get("best_emp_id")
-            
-            # Check if they returned back (hysteresis reset)
-            y_start_val = track.get("y_start_original", track["centroids"][0][1])
-            if self.check_hysteresis_reset(crossing_dir, curr_centroid[1], y_start_val, y_line=y_line):
-                track["crossed"] = False
-                track["crossing_point"] = None
-                track["crossing_direction"] = ""
-                logger.info(f"[{self.name}] [Path Track] Cancelled {crossing_dir} crossing for track {tid} -- returned to wrong side (y={curr_centroid[1]} relative to start y={y_start_val:.0f})")
-
         # Run fallback trajectory analysis if standard checks did not trigger
         if not track.get("crossed", False):
             self.check_fallback_trajectory(tid, frame)
+
+        # ── Fast Immediate Crossing Confirmation ─────────────────────────────
+        # Once crossed, confirm immediately as soon as identity is verified (confidence >= threshold),
+        # without forcing the user to wait or disappear from the camera.
+        if track.get("crossed", False) and not track.get("confirmed", False):
+            has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
+            crossing_dir = track.get("crossing_direction", "")
+
+            if has_emp:
+                track["confirmed"] = True
+                logger.info(f"[{self.name}] [Immediate Confirmation] Track {tid} ({track.get('best_emp_id')}) confirmed past threshold ({crossing_dir}).")
+                self.confirm_attendance_event(tid, track.get("best_frame", frame))
 
 
     def confirm_attendance_event(self, tid, frame):
@@ -1292,16 +1750,16 @@ class CCTVStreamProcessor(threading.Thread):
                 logger.info(f"[{self.name}] Skipping unknown log for blurry/reflection object on track {tid} (liveness failed).")
                 return
 
-        # 4. Require genuine walking trajectory displacement (human walking across frame >= 45px)
-        track_min_x = track.get("track_min_x", 0)
-        track_max_x = track.get("track_max_x", 0)
-        track_min_y = track.get("track_min_y", 0)
-        track_max_y = track.get("track_max_y", 0)
-        disp_x = abs(track_max_x - track_min_x)
-        disp_y = abs(track_max_y - track_min_y)
-        if disp_x < 45 and disp_y < 45:
-            logger.info(f"[{self.name}] Skipping event for stationary background track {tid} (disp={disp_x:.0f}x{disp_y:.0f}).")
-            return
+            # 4. Require genuine walking trajectory displacement for unknown visitors (>= 45px)
+            track_min_x = track.get("track_min_x", 0)
+            track_max_x = track.get("track_max_x", 0)
+            track_min_y = track.get("track_min_y", 0)
+            track_max_y = track.get("track_max_y", 0)
+            disp_x = abs(track_max_x - track_min_x)
+            disp_y = abs(track_max_y - track_min_y)
+            if disp_x < 45 and disp_y < 45:
+                logger.info(f"[{self.name}] Skipping unknown visitor log for stationary track {tid} (disp={disp_x:.0f}x{disp_y:.0f}).")
+                return
 
         # Resolve event direction (default to camera's configured event type if set)
         if self.event_type in ["entry", "exit"]:
@@ -1324,19 +1782,29 @@ class CCTVStreamProcessor(threading.Thread):
 
         logger.info(f"[{self.name}] [CONFIRMED] Employee {emp_id} attendance logged. Event: {resolved_event}")
 
-        # Crop raw face from the clean frame before drawing audit markings
+        # Crop raw face from the best recognized frame before drawing audit markings
+        target_frame = track.get("best_recognized_frame")
+        if target_frame is None:
+            target_frame = track.get("best_frame")
+        if target_frame is None and frame is not None:
+            target_frame = frame.copy()
+            
+        best_bbox_src = track.get("best_recognized_bbox")
+        if best_bbox_src is None:
+            best_bbox_src = track.get("best_bbox", bbox)
+        
         raw_face_base64 = ""
-        if frame is not None:
+        if target_frame is not None:
             try:
-                h, w = frame.shape[:2]
-                x1, y1, x2, y2 = map(int, bbox)
+                h, w = target_frame.shape[:2]
+                x1, y1, x2, y2 = map(int, best_bbox_src)
                 pad_w = int((x2 - x1) * 0.15)
                 pad_h = int((y2 - y1) * 0.15)
                 crop_y1 = max(0, y1 - pad_h)
                 crop_y2 = min(h, y2 + pad_h)
                 crop_x1 = max(0, x1 - pad_w)
                 crop_x2 = min(w, x2 + pad_w)
-                face_crop = frame[crop_y1:crop_y2, crop_x1:crop_x2]
+                face_crop = target_frame[crop_y1:crop_y2, crop_x1:crop_x2]
                 
                 if face_crop.size > 0:
                     _, crop_buf = cv2.imencode('.jpg', face_crop)
@@ -1345,7 +1813,7 @@ class CCTVStreamProcessor(threading.Thread):
                 logger.error(f"[{self.name}] Error cropping face: {crop_err}")
 
         # Render visual bounding boxes, vector lines, and trajectory history on the frame for auditing
-        audit_frame = frame.copy() if frame is not None else np.zeros((720, 1280, 3), dtype=np.uint8)
+        audit_frame = target_frame.copy() if target_frame is not None else np.zeros((720, 1280, 3), dtype=np.uint8)
         h, w = audit_frame.shape[:2]
         
         cv2.putText(audit_frame, f"{self.name} - {resolved_event.upper()}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
@@ -1375,76 +1843,7 @@ class CCTVStreamProcessor(threading.Thread):
             cv2.rectangle(audit_frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
             cv2.putText(audit_frame, f"{emp_id} ({confidence*100:.1f}%)", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
-        is_entry_cam = 'entrance' in self.name.lower() or 'entry' in self.name.lower() or self.event_type == 'entry'
-        is_exit_cam = 'exit' in self.name.lower() or self.event_type == 'exit'
-        is_gate1_entry = self.name.lower() == 'gate 1 entry'
-        is_gate1_exit = self.name.lower() == 'gate 1 exit'
-        is_gate3_entry = self.name.lower() == 'gate 3 entry'
-        is_gate3_exit = self.name.lower() == 'gate 3 exit'
-
-        if is_gate1_entry:
-            y_door = int(h * 0.44)
-            x_left = int(w * 0.35)
-            x_right = int(w * 0.58)
-            cv2.line(audit_frame, (x_left, y_door), (x_right, y_door), (0, 0, 255), 2)
-            cv2.line(audit_frame, (x_left, 0), (x_left, y_door), (0, 0, 255), 2)
-            cv2.line(audit_frame, (x_right, 0), (x_right, y_door), (0, 0, 255), 2)
-            mode_label = "ENTRY" if is_entry_cam else "EXIT"
-            cv2.putText(audit_frame, f"GLASS DOOR {mode_label} ZONE", (x_left + 10, y_door - 10), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
-        elif is_gate1_exit:
-            crossing_line_y = int(h * 0.55)
-            x_door_left  = int(w * 0.18)
-            x_door_right = int(w * 0.38)
-            cv2.line(audit_frame, (x_door_left, crossing_line_y), (x_door_right, crossing_line_y), (0, 255, 255), 2)
-            cv2.line(audit_frame, (x_door_left, 0), (x_door_left, crossing_line_y), (0, 255, 255), 1)
-            cv2.line(audit_frame, (x_door_right, 0), (x_door_right, crossing_line_y), (0, 255, 255), 1)
-            cv2.putText(audit_frame, "GATE 1 EXIT LINE", (x_door_left + 5, crossing_line_y - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 2)
-        elif is_gate3_entry:
-            x_left = int(w * 0.39)
-            x_right_top = int(w * 0.96)
-            x_right_mid = int(w * 0.87)
-            y_left_bottom = int(h * 0.72)
-            y_right_bottom = int(h * 0.99)
-            cv2.line(audit_frame, (x_left, 0), (x_left, y_left_bottom), (0, 0, 255), 2)
-            cv2.line(audit_frame, (x_right_top, 0), (x_right_mid, y_right_bottom), (0, 0, 255), 2)
-            cv2.line(audit_frame, (x_left, y_left_bottom), (x_right_mid, y_right_bottom), (0, 0, 255), 2)
-            cv2.putText(audit_frame, "GATE 3 ENTRY CORRIDOR", (x_left + 15, y_left_bottom - 15), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-        elif is_gate3_exit:
-            x_left = int(w * 0.20)
-            x_left_bottom = int(w * 0.24)
-            x_right_top = int(w * 0.56)
-            x_right_bottom = int(w * 0.58)
-            y_left_bottom = int(h * 0.77)
-            y_right_bottom = int(h * 0.63)
-            cv2.line(audit_frame, (x_left, 0), (x_left_bottom, y_left_bottom), (0, 0, 255), 2)
-            cv2.line(audit_frame, (x_right_top, 0), (x_right_bottom, y_right_bottom), (0, 0, 255), 2)
-            cv2.line(audit_frame, (x_left_bottom, y_left_bottom), (x_right_bottom, y_right_bottom), (0, 0, 255), 2)
-            cv2.putText(audit_frame, "GATE 3 EXIT CORRIDOR", (x_left_bottom + 15, y_left_bottom - 15), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-        else:
-            if is_entry_cam:
-                y_line = self.get_y_line(h)
-                x_left = int(w * 0.35)
-                x_right = int(w * 0.70)
-                cv2.line(audit_frame, (0, y_line), (w, y_line), (0, 0, 255), 2)
-                cv2.line(audit_frame, (x_left, 0), (x_left, h), (0, 0, 255), 2)
-                cv2.line(audit_frame, (x_right, 0), (x_right, h), (0, 0, 255), 2)
-                cv2.putText(audit_frame, "VIRTUAL ATTENDANCE LINE (MID)", (10, y_line - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                cv2.putText(audit_frame, "VIRTUAL ATTENDANCE LINE (LEFT)", (x_left + 5, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
-                cv2.putText(audit_frame, "VIRTUAL ATTENDANCE LINE (RIGHT)", (x_right + 10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
-            elif is_exit_cam:
-                y_line = self.get_y_line(h)
-                x_left = int(w * 0.32)
-                x_right = int(w * 0.55)
-                cv2.line(audit_frame, (0, y_line), (w, y_line), (0, 0, 255), 2)
-                cv2.line(audit_frame, (x_left, 0), (x_left, h), (0, 0, 255), 2)
-                cv2.line(audit_frame, (x_right, 0), (x_right, h), (0, 0, 255), 2)
-                cv2.putText(audit_frame, "VIRTUAL ATTENDANCE LINE (MID)", (10, y_line - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                cv2.putText(audit_frame, "VIRTUAL ATTENDANCE LINE (LEFT)", (x_left + 5, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
-                cv2.putText(audit_frame, "VIRTUAL ATTENDANCE LINE (RIGHT)", (x_right + 10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+        draw_gate_boundary_overlay(audit_frame, self.name, self.event_type)
 
         for i in range(1, len(track["centroids"])):
             c_prev = tuple(map(int, track["centroids"][i-1]))
@@ -1456,8 +1855,44 @@ class CCTVStreamProcessor(threading.Thread):
         if crossing_pt is not None:
             cv2.circle(audit_frame, tuple(map(int, crossing_pt)), 8, (0, 255, 255), -1)
 
-        frames_buffer = list(track.get("frames_buffer", []))
-        track["frames_buffer"] = []
+        # Extract video clip time-aligned to the EXACT moment the photo was captured from the camera
+        t_photo = track.get("best_recognized_time") or track.get("best_frame_time") or track.get("crossing_time") or time.time()
+
+        # Ensure at least 2.0s of post-roll after the photo has been grabbed by the camera feed
+        post_elapsed = time.time() - t_photo
+        if post_elapsed < 2.0:
+            time.sleep(min(2.0 - post_elapsed, 1.5))
+
+        with self.video_ring_lock:
+            ring_list = list(self.video_ring)
+
+        frames_buffer = []
+        if ring_list:
+            # Find the frame in video_ring closest in time to the photo capture
+            best_diff = float('inf')
+            idx_center = len(ring_list) - 1
+            for i, (t_v, _) in enumerate(ring_list):
+                diff = abs(t_v - t_photo)
+                if diff < best_diff:
+                    best_diff = diff
+                    idx_center = i
+
+            # Target 50 frames (5.0s @ 10 FPS): 25 frames approach + photo + 25 frames crossing
+            target_pre = 25
+            target_post = 25
+            frames_needed = 50
+
+            idx_start = max(0, idx_center - target_pre)
+            idx_end = min(len(ring_list), idx_center + target_post + 1)
+
+            # Adjust slice window to get up to 50 frames while keeping idx_center centered
+            if (idx_end - idx_start) < frames_needed:
+                idx_start = max(0, idx_end - frames_needed)
+            if (idx_end - idx_start) < frames_needed:
+                idx_end = min(len(ring_list), idx_start + frames_needed)
+
+            frames_buffer = [f for _, f in ring_list[idx_start:idx_end]]
+            logger.info(f"[{self.name}] [Video Slicing] Sliced {len(frames_buffer)} frames centered at index {idx_center} (t_diff={best_diff:.3f}s from photo).")
 
         _, buffer = cv2.imencode('.jpg', audit_frame)
         jpg_as_text = base64.b64encode(buffer).decode('utf-8')
@@ -1665,7 +2100,7 @@ class CCTVStreamProcessor(threading.Thread):
         self.running = False
 
 
-def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=0.38, node_server="http://localhost:3000", invert_direction=False, y_line_percent=None, ignore_roi=None):
+def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=0.36, node_server="http://localhost:3000", invert_direction=False, y_line_percent=None, ignore_roi=None):
     with active_cameras_lock:
         if camera_id in active_cameras:
             existing = active_cameras[camera_id]
