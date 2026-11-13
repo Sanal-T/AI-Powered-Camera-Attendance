@@ -5677,27 +5677,29 @@ function openSelfieLightbox(imageUrl, metaHtml, videoUrl = '') {
           
           ${imageUrl ? `
             <div style="flex: 1 1 280px; max-width: 100%; display: flex; flex-direction: column;">
-              <div style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; padding: 0 2px;">
-                <span style="display: flex; align-items: center; gap: 6px;">
+              <div style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; padding: 0 2px; min-height: 28px;">
+                <span style="display: flex; align-items: center; gap: 6px; color: var(--text-primary);">
                   <i data-lucide="image" style="width: 15px; height: 15px; color: var(--color-primary);"></i> Capture Photo
                 </span>
-                <button type="button" class="btn btn-sm" onclick="window.enlargePhoto('${imageUrl}')" title="View Fullscreen" style="background: rgba(255, 107, 0, 0.12); border: 1px solid rgba(255, 107, 0, 0.3); color: var(--color-primary); padding: 3px 10px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 5px; transition: all 0.2s;" onmouseover="this.style.background='var(--color-primary)'; this.style.color='#fff';" onmouseout="this.style.background='rgba(255, 107, 0, 0.12)'; this.style.color='var(--color-primary)';">
-                  <i data-lucide="maximize-2" style="width: 12px; height: 12px;"></i> Fullscreen
+                <button type="button" class="btn btn-sm" onclick="window.openEnlargeMedia('image', '${imageUrl}', 'Attendance Capture Photo')" title="Enlarge Photo" style="background: rgba(255, 255, 255, 0.05); border: 1px solid var(--glass-border); color: var(--text-secondary); padding: 3px 10px; border-radius: 6px; font-size: 0.75rem; font-weight: 500; cursor: pointer; display: flex; align-items: center; gap: 5px; transition: all 0.2s ease;" onmouseover="this.style.background='rgba(255, 107, 0, 0.15)'; this.style.borderColor='rgba(255, 107, 0, 0.35)'; this.style.color='var(--color-primary)';" onmouseout="this.style.background='rgba(255, 255, 255, 0.05)'; this.style.borderColor='var(--glass-border)'; this.style.color='var(--text-secondary)';">
+                  <i data-lucide="maximize-2" style="width: 12px; height: 12px;"></i> Enlarge
                 </button>
               </div>
-              <div style="position: relative; overflow: hidden; border-radius: 8px; border: 1px solid var(--glass-border); background: #0b0c13; aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; box-shadow: var(--shadow-lg); cursor: zoom-in;" onclick="window.enlargePhoto('${imageUrl}')" title="Click to view fullscreen">
-                <img id="selfie-modal-img" src="${imageUrl}" alt="Capture Image" style="max-width: 100%; max-height: 100%; object-fit: contain; transition: transform 0.2s ease;">
-                <div style="position: absolute; bottom: 8px; right: 8px; background: rgba(15, 15, 21, 0.85); border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; padding: 4px 8px; color: #fff; font-size: 0.72rem; display: flex; align-items: center; gap: 4px; backdrop-filter: blur(4px); pointer-events: none; box-shadow: 0 2px 6px rgba(0,0,0,0.5);">
-                  <i data-lucide="maximize-2" style="width: 12px; height: 12px; color: var(--color-primary);"></i> Click to Enlarge
-                </div>
+              <div style="position: relative; overflow: hidden; border-radius: 8px; border: 1px solid var(--glass-border); background: #0b0c13; aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; box-shadow: var(--shadow-lg); cursor: zoom-in;" onclick="window.openEnlargeMedia('image', '${imageUrl}', 'Attendance Capture Photo')" title="Click to enlarge photo">
+                <img id="selfie-modal-img" src="${imageUrl}" alt="Capture Image" style="max-width: 100%; max-height: 100%; object-fit: contain;">
               </div>
             </div>
           ` : ''}
           
           ${videoUrl ? `
             <div style="flex: 1 1 280px; max-width: 100%; display: flex; flex-direction: column;">
-              <div style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; display: flex; align-items: center; gap: 6px; justify-content: center;">
-                <i data-lucide="video" style="width: 15px; height: 15px; color: #00e676;"></i> Event Video
+              <div style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; padding: 0 2px; min-height: 28px;">
+                <span style="display: flex; align-items: center; gap: 6px; color: var(--text-primary);">
+                  <i data-lucide="video" style="width: 15px; height: 15px; color: #00e676;"></i> Event Video
+                </span>
+                <button type="button" class="btn btn-sm" onclick="window.openEnlargeMedia('video', '${videoUrl}', 'Attendance Event Video')" title="Enlarge Video" style="background: rgba(255, 255, 255, 0.05); border: 1px solid var(--glass-border); color: var(--text-secondary); padding: 3px 10px; border-radius: 6px; font-size: 0.75rem; font-weight: 500; cursor: pointer; display: flex; align-items: center; gap: 5px; transition: all 0.2s ease;" onmouseover="this.style.background='rgba(0, 230, 118, 0.15)'; this.style.borderColor='rgba(0, 230, 118, 0.35)'; this.style.color='#00e676';" onmouseout="this.style.background='rgba(255, 255, 255, 0.05)'; this.style.borderColor='var(--glass-border)'; this.style.color='var(--text-secondary)';">
+                  <i data-lucide="maximize-2" style="width: 12px; height: 12px;"></i> Enlarge
+                </button>
               </div>
               <div style="position: relative; overflow: hidden; border-radius: 8px; border: 1px solid var(--glass-border); background: #0b0c13; aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; box-shadow: var(--shadow-lg);">
                 <video id="selfie-modal-video" controls autoplay style="max-width: 100%; max-height: 100%; object-fit: contain;">
@@ -7732,323 +7734,186 @@ function exportWeldersWeeklyExcel() {
   window.location.href = `/api/export/welders-weekly/excel?friday=${friday}`;
 }
 
-// Lightbox helper for enlarging profile photo with zoom, pan and close controls
-window.enlargeProfilePhoto = function(photoUrl) {
-  if (!photoUrl) return;
-  
-  let lightbox = document.getElementById('photo-lightbox-modal');
-  if (!lightbox) {
-    lightbox = document.createElement('div');
-    lightbox.id = 'photo-lightbox-modal';
-    lightbox.style = `
+// Unified Media Enlarge Modal for Photos, Videos, and Snapshots
+window.openEnlargeMedia = function(type, mediaUrl, titleText = '') {
+  if (!mediaUrl) return;
+
+  let modal = document.getElementById('media-enlarge-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'media-enlarge-modal';
+    modal.className = 'modal';
+    modal.style.cssText = `
       position: fixed;
-      top: 0;
-      left: 0;
-      width: 100vw;
-      height: 100vh;
-      background: rgba(0, 0, 0, 0.9);
-      z-index: 9999;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.88);
+      backdrop-filter: blur(10px);
+      z-index: 10000;
       display: none;
       align-items: center;
       justify-content: center;
-      opacity: 0;
-      transition: opacity 0.2s ease;
+      padding: 16px;
       user-select: none;
-      overflow: hidden;
     `;
-    
-    // Create control buttons bar
-    const controls = document.createElement('div');
-    controls.style = `
-      position: absolute;
-      top: 20px;
-      right: 20px;
-      display: flex;
-      gap: 12px;
-      z-index: 10000;
-      background: rgba(15, 15, 21, 0.75);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 8px;
-      padding: 6px 12px;
-      backdrop-filter: blur(10px);
-    `;
-    
-    // Helper to style buttons inside lightbox
-    const styleBtn = (btn) => {
-      btn.style = `
-        background: transparent;
-        border: none;
-        color: #fff;
-        cursor: pointer;
-        padding: 6px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border-radius: 4px;
-        transition: background 0.15s ease, color 0.15s ease;
-        outline: none;
-      `;
-      btn.onmouseover = () => { btn.style.background = 'rgba(255,255,255,0.08)'; };
-      btn.onmouseout = () => { btn.style.background = 'transparent'; };
+    modal.onclick = (e) => {
+      if (e.target === modal) window.closeEnlargeMedia();
+    };
+    document.body.appendChild(modal);
+  }
+
+  const isVideo = type === 'video';
+  const icon = isVideo ? 'video' : 'image';
+  const iconColor = isVideo ? '#00e676' : 'var(--color-primary)';
+  const defaultTitle = isVideo ? 'Event Video Recording' : 'Capture Photo View';
+  const displayTitle = titleText || defaultTitle;
+
+  modal.innerHTML = `
+    <div class="modal-content glass-card" style="max-width: 1080px; width: 92vw; max-height: 92vh; display: flex; flex-direction: column; background: var(--bg-secondary); border: 1px solid var(--glass-border); border-radius: var(--border-radius-md); box-shadow: var(--shadow-xl); overflow: hidden;" onclick="event.stopPropagation()">
+      <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--glass-border); background: var(--bg-secondary);">
+        <h3 style="margin: 0; font-size: 0.95rem; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+          <i data-lucide="${icon}" style="color: ${iconColor}; width: 18px; height: 18px;"></i>
+          <span>${displayTitle}</span>
+        </h3>
+        <div style="display: flex; align-items: center; gap: 6px;">
+          ${!isVideo ? `
+            <button type="button" id="btn-media-zoom-in" class="btn btn-sm" title="Zoom In (+)" style="background: rgba(255,255,255,0.06); border: 1px solid var(--glass-border); color: #fff; padding: 5px 8px; border-radius: 4px; cursor: pointer; display: flex; align-items: center;">
+              <i data-lucide="zoom-in" style="width: 15px; height: 15px;"></i>
+            </button>
+            <button type="button" id="btn-media-zoom-out" class="btn btn-sm" title="Zoom Out (-)" style="background: rgba(255,255,255,0.06); border: 1px solid var(--glass-border); color: #fff; padding: 5px 8px; border-radius: 4px; cursor: pointer; display: flex; align-items: center;">
+              <i data-lucide="zoom-out" style="width: 15px; height: 15px;"></i>
+            </button>
+            <button type="button" id="btn-media-reset" class="btn btn-sm" title="Reset Zoom (0)" style="background: rgba(255,255,255,0.06); border: 1px solid var(--glass-border); color: #fff; padding: 5px 8px; border-radius: 4px; cursor: pointer; display: flex; align-items: center;">
+              <i data-lucide="rotate-ccw" style="width: 15px; height: 15px;"></i>
+            </button>
+          ` : ''}
+          <button type="button" id="btn-media-fullscreen" class="btn btn-sm" title="Toggle Fullscreen (F)" style="background: rgba(255,255,255,0.06); border: 1px solid var(--glass-border); color: #fff; padding: 5px 8px; border-radius: 4px; cursor: pointer; display: flex; align-items: center;">
+            <i data-lucide="maximize" style="width: 15px; height: 15px;"></i>
+          </button>
+          <button type="button" class="btn-close" onclick="window.closeEnlargeMedia()" title="Close (Esc)" style="background: none; border: none; font-size: 1.4rem; cursor: pointer; color: var(--text-secondary); padding: 0 4px; line-height: 1; transition: color 0.15s;" onmouseover="this.style.color='#f43f5e'" onmouseout="this.style.color='var(--text-secondary)'">&times;</button>
+        </div>
+      </div>
+      <div id="media-enlarge-body" style="flex: 1; min-height: 480px; max-height: calc(92vh - 60px); background: #050608; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative;">
+        ${isVideo ? `
+          <video id="enlarge-viewer-video" controls autoplay loop style="width: 100%; height: 100%; max-height: calc(92vh - 60px); object-fit: contain;">
+            <source src="${mediaUrl}" type="${mediaUrl.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4'}">
+            Your browser does not support the video tag.
+          </video>
+        ` : `
+          <div id="enlarge-img-container" style="width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; cursor: grab;">
+            <img id="enlarge-viewer-img" src="${mediaUrl}" alt="Enlarged Photo" style="max-width: 95%; max-height: calc(92vh - 80px); object-fit: contain; transition: transform 0.15s ease-out; transform-origin: center center;">
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+
+  modal.style.display = 'flex';
+  if (window.lucide) window.lucide.createIcons();
+
+  // Fullscreen button
+  const fsBtn = document.getElementById('btn-media-fullscreen');
+  if (fsBtn) {
+    fsBtn.onclick = () => {
+      if (!document.fullscreenElement) {
+        if (modal.requestFullscreen) modal.requestFullscreen().catch(() => {});
+        else if (modal.webkitRequestFullscreen) modal.webkitRequestFullscreen();
+      } else {
+        if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      }
+    };
+  }
+
+  if (!isVideo) {
+    const imgContainer = document.getElementById('enlarge-img-container');
+    const img = document.getElementById('enlarge-viewer-img');
+    let scale = 1, translateX = 0, translateY = 0, isDragging = false, startX = 0, startY = 0;
+
+    const updateTransform = () => {
+      if (img) img.style.transform = `translate(${translateX}px, ${translateY}px) scale(${scale})`;
+      if (imgContainer) imgContainer.style.cursor = scale > 1 ? 'move' : 'grab';
     };
 
-    // Zoom In button
-    const btnZoomIn = document.createElement('button');
-    btnZoomIn.innerHTML = '<i data-lucide="zoom-in" style="width:16px; height:16px;"></i>';
-    btnZoomIn.title = 'Zoom In (+)';
-    styleBtn(btnZoomIn);
-    
-    // Zoom Out button
-    const btnZoomOut = document.createElement('button');
-    btnZoomOut.innerHTML = '<i data-lucide="zoom-out" style="width:16px; height:16px;"></i>';
-    btnZoomOut.title = 'Zoom Out (-)';
-    styleBtn(btnZoomOut);
-    
-    // Reset button
-    const btnReset = document.createElement('button');
-    btnReset.innerHTML = '<i data-lucide="rotate-ccw" style="width:16px; height:16px;"></i>';
-    btnReset.title = 'Reset View (0)';
-    styleBtn(btnReset);
-    
-    // Fullscreen toggle button
-    const btnFullscreen = document.createElement('button');
-    btnFullscreen.innerHTML = '<i data-lucide="maximize" style="width:16px; height:16px;"></i>';
-    btnFullscreen.title = 'Toggle Fullscreen Mode (F)';
-    styleBtn(btnFullscreen);
-    btnFullscreen.onclick = (e) => {
-      e.stopPropagation();
-      if (!document.fullscreenElement) {
-        if (lightbox.requestFullscreen) {
-          lightbox.requestFullscreen().catch(() => {});
-        } else if (lightbox.webkitRequestFullscreen) {
-          lightbox.webkitRequestFullscreen();
-        }
-      } else {
-        if (document.exitFullscreen) {
-          document.exitFullscreen().catch(() => {});
-        } else if (document.webkitExitFullscreen) {
-          document.webkitExitFullscreen();
-        }
-      }
-    };
-    
-    document.addEventListener('fullscreenchange', () => {
-      const isFs = !!document.fullscreenElement;
-      btnFullscreen.innerHTML = isFs 
-        ? '<i data-lucide="minimize" style="width:16px; height:16px;"></i>' 
-        : '<i data-lucide="maximize" style="width:16px; height:16px;"></i>';
-      btnFullscreen.title = isFs ? 'Exit Fullscreen' : 'Toggle Fullscreen Mode (F)';
-      if (window.lucide) window.lucide.createIcons({ node: btnFullscreen });
-    });
-    
-    // Close button
-    const btnClose = document.createElement('button');
-    btnClose.innerHTML = '<i data-lucide="x" style="width:16px; height:16px;"></i>';
-    btnClose.title = 'Close (Esc)';
-    styleBtn(btnClose);
-    btnClose.onmouseover = () => {
-      btnClose.style.background = 'rgba(244, 63, 94, 0.1)';
-      btnClose.style.color = '#f43f5e';
-    };
-    btnClose.onmouseout = () => {
-      btnClose.style.background = 'transparent';
-      btnClose.style.color = '#fff';
-    };
-    
-    controls.appendChild(btnZoomIn);
-    controls.appendChild(btnZoomOut);
-    controls.appendChild(btnReset);
-    controls.appendChild(btnFullscreen);
-    controls.appendChild(btnClose);
-    lightbox.appendChild(controls);
-    
-    // Create image container (to allow easy translate & scale)
-    const imgContainer = document.createElement('div');
-    imgContainer.id = 'photo-lightbox-img-container';
-    imgContainer.style = `
-      width: 100%;
-      height: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: grab;
-    `;
-    
-    const img = document.createElement('img');
-    img.id = 'photo-lightbox-img';
-    img.style = `
-      max-width: 90%;
-      max-height: 90%;
-      object-fit: contain;
-      border-radius: 6px;
-      box-shadow: 0 10px 40px rgba(0,0,0,0.8);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      transform-origin: center center;
-      transition: transform 0.15s ease-out;
-      pointer-events: auto;
-    `;
-    
-    imgContainer.appendChild(img);
-    lightbox.appendChild(imgContainer);
-    document.body.appendChild(lightbox);
-    
-    // State variables
-    let scale = 1;
-    let translateX = 0;
-    let translateY = 0;
-    let isDragging = false;
-    let startX = 0;
-    let startY = 0;
-    
-    function updateTransform() {
-      img.style.transform = `translate(${translateX}px, ${translateY}px) scale(${scale})`;
-      if (scale > 1) {
-        imgContainer.style.cursor = 'move';
-      } else {
-        imgContainer.style.cursor = 'grab';
-      }
-    }
-    
-    function resetView() {
-      scale = 1;
-      translateX = 0;
-      translateY = 0;
+    const resetView = () => {
+      scale = 1; translateX = 0; translateY = 0;
       updateTransform();
-    }
-    
-    btnZoomIn.onclick = (e) => {
-      e.stopPropagation();
+    };
+
+    document.getElementById('btn-media-zoom-in')?.addEventListener('click', () => {
       scale = Math.min(scale + 0.25, 4);
       updateTransform();
-    };
-    
-    btnZoomOut.onclick = (e) => {
-      e.stopPropagation();
+    });
+
+    document.getElementById('btn-media-zoom-out')?.addEventListener('click', () => {
       scale = Math.max(scale - 0.25, 0.5);
       updateTransform();
-    };
-    
-    btnReset.onclick = (e) => {
-      e.stopPropagation();
+    });
+
+    document.getElementById('btn-media-reset')?.addEventListener('click', () => {
       resetView();
-    };
-    
-    btnClose.onclick = (e) => {
-      e.stopPropagation();
-      closeLightbox();
-    };
-    
-    // Close lightbox on clicking background
-    lightbox.onclick = (e) => {
-      if (e.target === lightbox || e.target === imgContainer) {
-        closeLightbox();
-      }
-    };
-    
-    function closeLightbox() {
-      if (document.fullscreenElement) {
-        if (document.exitFullscreen) {
-          document.exitFullscreen().catch(() => {});
-        } else if (document.webkitExitFullscreen) {
-          document.webkitExitFullscreen();
+    });
+
+    if (imgContainer) {
+      imgContainer.ondblclick = (e) => {
+        e.preventDefault();
+        scale = scale > 1 ? 1 : 2.5;
+        translateX = 0; translateY = 0;
+        updateTransform();
+      };
+
+      imgContainer.onwheel = (e) => {
+        e.preventDefault();
+        scale = e.deltaY < 0 ? Math.min(scale + 0.15, 4) : Math.max(scale - 0.15, 0.5);
+        updateTransform();
+      };
+
+      imgContainer.onmousedown = (e) => {
+        e.preventDefault();
+        isDragging = true;
+        imgContainer.style.cursor = 'grabbing';
+        startX = e.clientX - translateX;
+        startY = e.clientY - translateY;
+      };
+
+      window.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        translateX = e.clientX - startX;
+        translateY = e.clientY - startY;
+        updateTransform();
+      });
+
+      window.addEventListener('mouseup', () => {
+        if (isDragging) {
+          isDragging = false;
+          if (imgContainer) imgContainer.style.cursor = scale > 1 ? 'move' : 'grab';
         }
-      }
-      lightbox.style.opacity = '0';
-      setTimeout(() => { 
-        lightbox.style.display = 'none'; 
-        resetView();
-      }, 200);
+      });
     }
-    
-    // Double click to toggle 2.5x zoom
-    imgContainer.ondblclick = (e) => {
-      e.preventDefault();
-      if (scale > 1) {
-        resetView();
-      } else {
-        scale = 2.5;
-        updateTransform();
-      }
-    };
-    
-    // Keyboard shortcuts while lightbox is active
-    window.addEventListener('keydown', (e) => {
-      if (lightbox.style.display !== 'flex') return;
-      if (e.key === '+' || e.key === '=') {
-        scale = Math.min(scale + 0.25, 4);
-        updateTransform();
-      } else if (e.key === '-' || e.key === '_') {
-        scale = Math.max(scale - 0.25, 0.5);
-        updateTransform();
-      } else if (e.key === '0') {
-        resetView();
-      } else if (e.key === 'f' || e.key === 'F') {
-        btnFullscreen.click();
-      }
-    });
-    
-    // Drag/Pan events
-    imgContainer.onmousedown = (e) => {
-      e.preventDefault();
-      isDragging = true;
-      imgContainer.style.cursor = 'grabbing';
-      startX = e.clientX - translateX;
-      startY = e.clientY - translateY;
-    };
-    
-    window.addEventListener('mousemove', (e) => {
-      if (!isDragging) return;
-      translateX = e.clientX - startX;
-      translateY = e.clientY - startY;
-      updateTransform();
-    });
-    
-    window.addEventListener('mouseup', () => {
-      if (isDragging) {
-        isDragging = false;
-        if (scale > 1) {
-          imgContainer.style.cursor = 'move';
-        } else {
-          imgContainer.style.cursor = 'grab';
-        }
-      }
-    });
-    
-    // Mouse wheel zoom
-    imgContainer.onwheel = (e) => {
-      e.preventDefault();
-      const zoomFactor = 0.1;
-      if (e.deltaY < 0) {
-        scale = Math.min(scale + zoomFactor, 4);
-      } else {
-        scale = Math.max(scale - zoomFactor, 0.5);
-      }
-      updateTransform();
-    };
-    
-    // Expose helpers for updates
-    lightbox.resetView = resetView;
   }
-  
-  const imgEl = document.getElementById('photo-lightbox-img');
-  imgEl.src = photoUrl;
-  
-  lightbox.style.display = 'flex';
-  if (window.lucide) {
-    window.lucide.createIcons({
-      node: lightbox
-    });
-  }
-  
-  setTimeout(() => {
-    lightbox.style.opacity = '1';
-    if (lightbox.resetView) lightbox.resetView();
-  }, 10);
 };
 
-// Aliases for opening photos/captured images in fullscreen lightbox
-window.enlargePhoto = window.enlargeProfilePhoto;
-window.openImageFullscreen = window.enlargeProfilePhoto;
+window.closeEnlargeMedia = function() {
+  const modal = document.getElementById('media-enlarge-modal');
+  if (modal) {
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    }
+    const vid = modal.querySelector('video');
+    if (vid) {
+      vid.pause();
+      vid.src = '';
+    }
+    modal.style.display = 'none';
+  }
+};
+
+// Aliases for opening photos/captured images in unified modal
+window.enlargePhoto = function(photoUrl) {
+  window.openEnlargeMedia('image', photoUrl, 'Attendance Capture Photo');
+};
+window.enlargeProfilePhoto = function(photoUrl) {
+  window.openEnlargeMedia('image', photoUrl, 'Employee Profile Photo');
+};
+window.openImageFullscreen = window.enlargePhoto;
 
 // Document Preview Helper supporting Images and PDFs
 window.getDocPreviewHtml = function(docUrl, fallbackIcon) {
@@ -8067,8 +7932,38 @@ window.getDocPreviewHtml = function(docUrl, fallbackIcon) {
 
 // Global event listener for Escape key to close modals & lightbox
 window.addEventListener('keydown', (e) => {
+  // 1. Handle shortcuts when unified media-enlarge-modal is open
+  const mediaModal = document.getElementById('media-enlarge-modal');
+  if (mediaModal && mediaModal.style.display === 'flex') {
+    if (e.key === 'Escape') {
+      window.closeEnlargeMedia();
+      return;
+    }
+    if (e.key === 'f' || e.key === 'F') {
+      document.getElementById('btn-media-fullscreen')?.click();
+      return;
+    }
+    const vid = mediaModal.querySelector('video');
+    if (vid && (e.key === ' ' || e.code === 'Space')) {
+      e.preventDefault();
+      if (vid.paused) vid.play();
+      else vid.pause();
+      return;
+    }
+    if (!vid) {
+      if (e.key === '+' || e.key === '=') {
+        document.getElementById('btn-media-zoom-in')?.click();
+      } else if (e.key === '-' || e.key === '_') {
+        document.getElementById('btn-media-zoom-out')?.click();
+      } else if (e.key === '0') {
+        document.getElementById('btn-media-reset')?.click();
+      }
+    }
+    return;
+  }
+
   if (e.key === 'Escape') {
-    // 1. Close Photo Lightbox
+    // Legacy Photo Lightbox (if active)
     const lightbox = document.getElementById('photo-lightbox-modal');
     if (lightbox && lightbox.style.display === 'flex') {
       lightbox.style.opacity = '0';
