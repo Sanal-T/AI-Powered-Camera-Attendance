@@ -582,17 +582,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }, 30000);
 
-  // ── CCTV Preview Snapshot Auto-Refresh: update camera card preview pictures every 1.2 seconds ──
-  // This updates static snapshots without opening persistent MJPEG HTTP connections, preventing browser HTTP/1.1 connection exhaustion.
+  // ── High-FPS Smooth CCTV Preview Card Refresher ──
+  const activeStreamLoaders = new Set();
+  function startCctvCardStreamer() {
+    const previewImgs = document.querySelectorAll('.cctv-preview-img');
+    previewImgs.forEach(img => {
+      const camId = img.getAttribute('data-camera-id');
+      if (!camId || activeStreamLoaders.has(camId)) return;
+
+      activeStreamLoaders.add(camId);
+      const loadNext = () => {
+        // If element is removed from DOM or tab inactive, stop
+        if (!document.body.contains(img)) {
+          activeStreamLoaders.delete(camId);
+          return;
+        }
+        const nextImg = new Image();
+        nextImg.onload = () => {
+          img.src = nextImg.src;
+          setTimeout(loadNext, 120); // Smooth ~8 FPS live preview without connection exhaustion
+        };
+        nextImg.onerror = () => {
+          setTimeout(loadNext, 1500); // Retry gracefully if camera offline
+        };
+        nextImg.src = `/api/cctv/snapshot/${camId}?t=${Date.now()}`;
+      };
+      loadNext();
+    });
+  }
+
   setInterval(() => {
     try {
-      const previewImgs = document.querySelectorAll('.cctv-preview-img');
-      previewImgs.forEach(img => {
-        const camId = img.getAttribute('data-camera-id');
-        if (camId) {
-          img.src = `/api/cctv/snapshot/${camId}?t=${Date.now()}`;
-        }
-      });
+      startCctvCardStreamer();
       // Also update HUD timestamps
       const timeEls = document.querySelectorAll('.cctv-hud-timestamp');
       const timeString = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ' ' + new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -600,7 +621,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (e) {
       // Passive check fails silently
     }
-  }, 1200);
+  }, 1000);
 
 
   // Register Service Worker for PWA Standalone App Install on Dashboard
@@ -2130,6 +2151,9 @@ function renderCameraEventsTable(events) {
           <button class="btn-table-action" onclick="openCameraEventEditor('${event.id}', '${event.employeeId}')" title="Correct Employee Identification">
             <i data-lucide="edit-3" style="width: 14px; height: 14px;"></i>
           </button>
+          <button class="btn-table-action btn-action-danger" onclick="deleteCameraEvent('${event.id}')" title="Delete Attendance Log" style="color: var(--color-error, #f43f5e);">
+            <i data-lucide="trash-2" style="width: 14px; height: 14px;"></i>
+          </button>
         </div>
       </td>
     `;
@@ -2138,6 +2162,32 @@ function renderCameraEventsTable(events) {
 
   if (window.lucide) {
     window.lucide.createIcons();
+  }
+}
+
+async function deleteCameraEvent(eventId) {
+  if (!confirm('Are you sure you want to delete this camera attendance log?')) {
+    return;
+  }
+  try {
+    const res = await fetch(`/api/attendance/camera/${eventId}`, {
+      method: 'DELETE'
+    });
+    const data = await res.json();
+    if (res.ok) {
+      showNotification ? showNotification('Camera attendance log deleted.', 'success') : alert('Camera attendance log deleted.');
+      if (typeof fetchCameraData === 'function') {
+        fetchCameraData();
+      } else if (typeof loadCameraEvents === 'function') {
+        loadCameraEvents();
+      } else {
+        window.location.reload();
+      }
+    } else {
+      alert(data.error || 'Failed to delete camera event.');
+    }
+  } catch (err) {
+    alert('Server error while deleting event.');
   }
 }
 
@@ -5627,11 +5677,19 @@ function openSelfieLightbox(imageUrl, metaHtml, videoUrl = '') {
           
           ${imageUrl ? `
             <div style="flex: 1 1 280px; max-width: 100%; display: flex; flex-direction: column;">
-              <div style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; display: flex; align-items: center; gap: 6px; justify-content: center;">
-                <i data-lucide="image" style="width: 15px; height: 15px; color: var(--color-primary);"></i> Capture Photo
+              <div style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; padding: 0 2px;">
+                <span style="display: flex; align-items: center; gap: 6px;">
+                  <i data-lucide="image" style="width: 15px; height: 15px; color: var(--color-primary);"></i> Capture Photo
+                </span>
+                <button type="button" class="btn btn-sm" onclick="window.enlargePhoto('${imageUrl}')" title="View Fullscreen" style="background: rgba(255, 107, 0, 0.12); border: 1px solid rgba(255, 107, 0, 0.3); color: var(--color-primary); padding: 3px 10px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 5px; transition: all 0.2s;" onmouseover="this.style.background='var(--color-primary)'; this.style.color='#fff';" onmouseout="this.style.background='rgba(255, 107, 0, 0.12)'; this.style.color='var(--color-primary)';">
+                  <i data-lucide="maximize-2" style="width: 12px; height: 12px;"></i> Fullscreen
+                </button>
               </div>
-              <div style="position: relative; overflow: hidden; border-radius: 8px; border: 1px solid var(--glass-border); background: #0b0c13; aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; box-shadow: var(--shadow-lg);">
-                <img id="selfie-modal-img" src="${imageUrl}" alt="Capture Image" style="max-width: 100%; max-height: 100%; object-fit: contain;">
+              <div style="position: relative; overflow: hidden; border-radius: 8px; border: 1px solid var(--glass-border); background: #0b0c13; aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; box-shadow: var(--shadow-lg); cursor: zoom-in;" onclick="window.enlargePhoto('${imageUrl}')" title="Click to view fullscreen">
+                <img id="selfie-modal-img" src="${imageUrl}" alt="Capture Image" style="max-width: 100%; max-height: 100%; object-fit: contain; transition: transform 0.2s ease;">
+                <div style="position: absolute; bottom: 8px; right: 8px; background: rgba(15, 15, 21, 0.85); border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; padding: 4px 8px; color: #fff; font-size: 0.72rem; display: flex; align-items: center; gap: 4px; backdrop-filter: blur(4px); pointer-events: none; box-shadow: 0 2px 6px rgba(0,0,0,0.5);">
+                  <i data-lucide="maximize-2" style="width: 12px; height: 12px; color: var(--color-primary);"></i> Click to Enlarge
+                </div>
               </div>
             </div>
           ` : ''}
@@ -5741,7 +5799,7 @@ async function openDisputeInspector(employeeId, employeeName, date) {
       <div style="display: grid; grid-template-columns: 1fr; gap: 20px; text-align: center; padding: 10px;">
         ${match.imageUrl ? `
           <div style="position: relative; display: inline-block; width: 100%;" id="dispute-media-container">
-            <img id="dispute-img" src="${match.imageUrl}" alt="CCTV Snapshot" style="max-width: 100%; max-height: 50vh; border-radius: 8px; box-shadow: var(--shadow-lg); border: 1px solid var(--glass-border); object-fit: contain; display: block; margin: 0 auto;">
+            <img id="dispute-img" src="${match.imageUrl}" alt="CCTV Snapshot" onclick="window.enlargePhoto('${match.imageUrl}')" title="Click to view fullscreen" style="max-width: 100%; max-height: 50vh; border-radius: 8px; box-shadow: var(--shadow-lg); border: 1px solid var(--glass-border); object-fit: contain; display: block; margin: 0 auto; cursor: zoom-in;">
             ${match.videoUrl ? `
               <div id="dispute-play-btn" onclick="
                 const img = document.getElementById('dispute-img');
@@ -7737,21 +7795,56 @@ window.enlargeProfilePhoto = function(photoUrl) {
     // Zoom In button
     const btnZoomIn = document.createElement('button');
     btnZoomIn.innerHTML = '<i data-lucide="zoom-in" style="width:16px; height:16px;"></i>';
+    btnZoomIn.title = 'Zoom In (+)';
     styleBtn(btnZoomIn);
     
     // Zoom Out button
     const btnZoomOut = document.createElement('button');
     btnZoomOut.innerHTML = '<i data-lucide="zoom-out" style="width:16px; height:16px;"></i>';
+    btnZoomOut.title = 'Zoom Out (-)';
     styleBtn(btnZoomOut);
     
     // Reset button
     const btnReset = document.createElement('button');
-    btnReset.innerHTML = '<i data-lucide="maximize" style="width:16px; height:16px;"></i>';
+    btnReset.innerHTML = '<i data-lucide="rotate-ccw" style="width:16px; height:16px;"></i>';
+    btnReset.title = 'Reset View (0)';
     styleBtn(btnReset);
+    
+    // Fullscreen toggle button
+    const btnFullscreen = document.createElement('button');
+    btnFullscreen.innerHTML = '<i data-lucide="maximize" style="width:16px; height:16px;"></i>';
+    btnFullscreen.title = 'Toggle Fullscreen Mode (F)';
+    styleBtn(btnFullscreen);
+    btnFullscreen.onclick = (e) => {
+      e.stopPropagation();
+      if (!document.fullscreenElement) {
+        if (lightbox.requestFullscreen) {
+          lightbox.requestFullscreen().catch(() => {});
+        } else if (lightbox.webkitRequestFullscreen) {
+          lightbox.webkitRequestFullscreen();
+        }
+      } else {
+        if (document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        }
+      }
+    };
+    
+    document.addEventListener('fullscreenchange', () => {
+      const isFs = !!document.fullscreenElement;
+      btnFullscreen.innerHTML = isFs 
+        ? '<i data-lucide="minimize" style="width:16px; height:16px;"></i>' 
+        : '<i data-lucide="maximize" style="width:16px; height:16px;"></i>';
+      btnFullscreen.title = isFs ? 'Exit Fullscreen' : 'Toggle Fullscreen Mode (F)';
+      if (window.lucide) window.lucide.createIcons({ node: btnFullscreen });
+    });
     
     // Close button
     const btnClose = document.createElement('button');
     btnClose.innerHTML = '<i data-lucide="x" style="width:16px; height:16px;"></i>';
+    btnClose.title = 'Close (Esc)';
     styleBtn(btnClose);
     btnClose.onmouseover = () => {
       btnClose.style.background = 'rgba(244, 63, 94, 0.1)';
@@ -7765,6 +7858,7 @@ window.enlargeProfilePhoto = function(photoUrl) {
     controls.appendChild(btnZoomIn);
     controls.appendChild(btnZoomOut);
     controls.appendChild(btnReset);
+    controls.appendChild(btnFullscreen);
     controls.appendChild(btnClose);
     lightbox.appendChild(controls);
     
@@ -7852,12 +7946,46 @@ window.enlargeProfilePhoto = function(photoUrl) {
     };
     
     function closeLightbox() {
+      if (document.fullscreenElement) {
+        if (document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        }
+      }
       lightbox.style.opacity = '0';
       setTimeout(() => { 
         lightbox.style.display = 'none'; 
         resetView();
       }, 200);
     }
+    
+    // Double click to toggle 2.5x zoom
+    imgContainer.ondblclick = (e) => {
+      e.preventDefault();
+      if (scale > 1) {
+        resetView();
+      } else {
+        scale = 2.5;
+        updateTransform();
+      }
+    };
+    
+    // Keyboard shortcuts while lightbox is active
+    window.addEventListener('keydown', (e) => {
+      if (lightbox.style.display !== 'flex') return;
+      if (e.key === '+' || e.key === '=') {
+        scale = Math.min(scale + 0.25, 4);
+        updateTransform();
+      } else if (e.key === '-' || e.key === '_') {
+        scale = Math.max(scale - 0.25, 0.5);
+        updateTransform();
+      } else if (e.key === '0') {
+        resetView();
+      } else if (e.key === 'f' || e.key === 'F') {
+        btnFullscreen.click();
+      }
+    });
     
     // Drag/Pan events
     imgContainer.onmousedown = (e) => {
@@ -7917,6 +8045,10 @@ window.enlargeProfilePhoto = function(photoUrl) {
     if (lightbox.resetView) lightbox.resetView();
   }, 10);
 };
+
+// Aliases for opening photos/captured images in fullscreen lightbox
+window.enlargePhoto = window.enlargeProfilePhoto;
+window.openImageFullscreen = window.enlargeProfilePhoto;
 
 // Document Preview Helper supporting Images and PDFs
 window.getDocPreviewHtml = function(docUrl, fallbackIcon) {
