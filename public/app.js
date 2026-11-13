@@ -760,58 +760,82 @@ function registerSocketEvents() {
     const logoutBtn = document.getElementById('whatsapp-logout-btn');
     
     // Reset status classes
-    pill.className = "connection-pill";
-    badge.className = "status-badge";
+    if (pill) pill.className = "connection-pill";
+    if (badge) badge.className = "status-badge";
 
     if (status === 'ready') {
-      pill.classList.add('status-ready');
-      text.textContent = "WhatsApp Connected";
-      badge.classList.add('status-ready');
-      badge.textContent = "Connected & Active";
+      if (pill) pill.classList.add('status-ready');
+      if (text) text.textContent = "WhatsApp Connected";
+      if (badge) {
+        badge.classList.add('status-ready');
+        badge.textContent = "Connected & Active";
+      }
       if (logoutBtn) logoutBtn.style.display = 'inline-flex';
-      document.getElementById('qr-placeholder').style.display = 'flex';
-      document.getElementById('qr-image').style.display = 'none';
-      document.getElementById('scan-instructions').style.opacity = '0.5';
-      document.getElementById('qr-placeholder').innerHTML = `<i data-lucide="shield-check" class="text-green" style="width: 42px; height: 42px; color: var(--color-success);"></i><p style="color: var(--color-success); font-size: 0.85rem;">System linked & listening in background</p>`;
-      
-      visual.classList.add('connected');
+      const qrPl = document.getElementById('qr-placeholder');
+      const qrImg = document.getElementById('qr-image');
+      const scanInst = document.getElementById('scan-instructions');
+      if (qrPl) {
+        qrPl.style.display = 'flex';
+        qrPl.innerHTML = `<i data-lucide="shield-check" class="text-green" style="width: 42px; height: 42px; color: var(--color-success);"></i><p style="color: var(--color-success); font-size: 0.85rem;">System linked & listening in background</p>`;
+      }
+      if (qrImg) qrImg.style.display = 'none';
+      if (scanInst) scanInst.style.opacity = '0.5';
+      if (visual) visual.classList.add('connected');
       
       // Request settings refresh to get active group chats list
       fetch('/api/settings').then(r => r.json()).then(settings => {
         if (settings.whatsappGroupName) {
-          document.getElementById('active-group-badge').style.display = 'inline-flex';
-          document.getElementById('header-group-name').textContent = settings.whatsappGroupName;
+          const grpBadge = document.getElementById('active-group-badge');
+          const grpName = document.getElementById('header-group-name');
+          if (grpBadge) grpBadge.style.display = 'inline-flex';
+          if (grpName) grpName.textContent = settings.whatsappGroupName;
         }
-      });
+      }).catch(() => {});
     } else if (status === 'qr') {
-      pill.classList.add('status-connecting');
-      text.textContent = "Setup Required";
-      badge.classList.add('status-connecting');
-      badge.textContent = "Waiting for Scan";
+      if (pill) pill.classList.add('status-connecting');
+      if (text) text.textContent = "Setup Required";
+      if (badge) {
+        badge.classList.add('status-connecting');
+        badge.textContent = "Waiting for Scan";
+      }
       if (logoutBtn) logoutBtn.style.display = 'none';
-      document.getElementById('scan-instructions').style.opacity = '1';
-      visual.classList.remove('connected');
+      const scanInst = document.getElementById('scan-instructions');
+      if (scanInst) scanInst.style.opacity = '1';
+      if (visual) visual.classList.remove('connected');
     } else if (status === 'connecting' || status === 'authenticated') {
-      pill.classList.add('status-connecting');
-      text.textContent = "Authenticating...";
-      badge.classList.add('status-connecting');
-      badge.textContent = "Linking Session...";
+      if (pill) pill.classList.add('status-connecting');
+      if (text) text.textContent = "Authenticating...";
+      if (badge) {
+        badge.classList.add('status-connecting');
+        badge.textContent = "Linking Session...";
+      }
       if (logoutBtn) logoutBtn.style.display = 'none';
-      document.getElementById('qr-placeholder').style.display = 'flex';
-      document.getElementById('qr-image').style.display = 'none';
-      document.getElementById('qr-placeholder').innerHTML = `<i data-lucide="loader" class="animate-spin" style="color: var(--color-warning);"></i><p>Establishing secure socket connection...</p>`;
-      visual.classList.remove('connected');
+      const qrPl = document.getElementById('qr-placeholder');
+      const qrImg = document.getElementById('qr-image');
+      if (qrPl) {
+        qrPl.style.display = 'flex';
+        qrPl.innerHTML = `<i data-lucide="loader" class="animate-spin" style="color: var(--color-warning);"></i><p>Establishing secure socket connection...</p>`;
+      }
+      if (qrImg) qrImg.style.display = 'none';
+      if (visual) visual.classList.remove('connected');
     } else {
-      pill.classList.add('status-disconnected');
-      text.textContent = "Disconnected";
-      badge.classList.add('status-disconnected');
-      badge.textContent = "Disconnected";
+      if (pill) pill.classList.add('status-disconnected');
+      if (text) text.textContent = "Disconnected";
+      if (badge) {
+        badge.classList.add('status-disconnected');
+        badge.textContent = "Disconnected";
+      }
       if (logoutBtn) logoutBtn.style.display = 'none';
-      document.getElementById('qr-placeholder').style.display = 'flex';
-      document.getElementById('qr-image').style.display = 'none';
-      document.getElementById('qr-placeholder').innerHTML = `<i data-lucide="alert-circle" style="color: var(--color-error); width: 36px; height: 36px;"></i><p style="color: var(--color-error);">Engine disconnected. Attempting automatic reboot...</p>`;
-      visual.classList.remove('connected');
-      document.getElementById('active-group-badge').style.display = 'none';
+      const qrPl = document.getElementById('qr-placeholder');
+      const qrImg = document.getElementById('qr-image');
+      const grpBadge = document.getElementById('active-group-badge');
+      if (qrPl) {
+        qrPl.style.display = 'flex';
+        qrPl.innerHTML = `<i data-lucide="alert-circle" style="color: var(--color-error); width: 36px; height: 36px;"></i><p style="color: var(--color-error);">Engine disconnected. Attempting automatic reboot...</p>`;
+      }
+      if (qrImg) qrImg.style.display = 'none';
+      if (visual) visual.classList.remove('connected');
+      if (grpBadge) grpBadge.style.display = 'none';
     }
     
     if (window.lucide) window.lucide.createIcons();
@@ -822,10 +846,11 @@ function registerSocketEvents() {
     console.log("[Socket] New QR code loaded");
     const img = document.getElementById('qr-image');
     const placeholder = document.getElementById('qr-placeholder');
-    
-    placeholder.style.display = 'none';
-    img.src = qrDataUrl;
-    img.style.display = 'block';
+    if (placeholder) placeholder.style.display = 'none';
+    if (img) {
+      img.src = qrDataUrl;
+      img.style.display = 'block';
+    }
   });
 
   // 3. Receive WhatsApp messages in real-time
