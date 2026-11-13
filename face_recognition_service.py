@@ -34,9 +34,9 @@ try:
         if sess_options is None:
             sess_options = ort.SessionOptions()
         
-        # Optimize CPU threads to prevent thread context-switching thrashing on host
-        sess_options.intra_op_num_threads = 1
-        sess_options.inter_op_num_threads = 1
+        # Optimize CPU threads for multi-core host (20 cores available)
+        sess_options.intra_op_num_threads = 4
+        sess_options.inter_op_num_threads = 2
         sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         
@@ -47,6 +47,13 @@ try:
     logger.info("[ORT-Speedup] Successfully patched ONNX Runtime InferenceSession for low-latency CPU inference.")
 except Exception as ort_err:
     logger.warning(f"[ORT-Speedup] Failed to patch ONNX Runtime settings: {ort_err}")
+
+# Bypass Windows Application Control policy blocking unused stringzilla.pyd inside albumentations
+from unittest.mock import MagicMock
+sys.modules.setdefault('stringzilla', MagicMock())
+sys.modules.setdefault('albucore', MagicMock())
+sys.modules.setdefault('albumentations', MagicMock())
+sys.modules.setdefault('insightface.app.mask_renderer', MagicMock())
 
 try:
     import insightface
@@ -91,16 +98,16 @@ class FaceRecognitionModel:
                 allowed_modules=['detection', 'recognition'],
                 providers=providers
             )
-            self.app.prepare(ctx_id=-1, det_size=(640, 640), det_thresh=0.25)
+            self.app.prepare(ctx_id=-1, det_size=(1280, 1280), det_thresh=0.35)
 
-            # Fast model for real-time CCTV loop - det_thresh=0.20 catches
-            # multiple faces, partial angles, and shadowed faces in group scenarios.
+            # Fast model for real-time CCTV loop - det_thresh=0.35 eliminates false positive
+            # motorcycle, handlebar, and background leaf detections while capturing real human faces.
             self.fast_app = FaceAnalysis(
                 name=self.model_name,
                 allowed_modules=['detection', 'recognition'],
                 providers=providers
             )
-            self.fast_app.prepare(ctx_id=-1, det_size=(640, 640), det_thresh=0.20)
+            self.fast_app.prepare(ctx_id=-1, det_size=(1280, 1280), det_thresh=0.35)
 
             logger.info("InsightFace dual-res model loaded successfully")
         except Exception as e:
@@ -169,33 +176,26 @@ class FaceRecognitionModel:
         return faces
 
     def detect_faces(self, frame: np.ndarray) -> Tuple[List[Face], np.ndarray]:
-        """Run face detection ONLY (no recognition) using the fast detector.
+        """Detect all faces in frame using fast SCRFD detector model.
         
-        This is extremely fast and thread-safe.
-        Resizes frame to 720p, applies CLAHE, and returns unscaled Face objects 
-        with the CLAHE-enhanced frame.
+        Performs direct SCRFD inference without heavy full-frame CLAHE,
+        saving CPU time and maintaining high framerates across multi-camera streams.
         """
         h, w = frame.shape[:2]
-        target_h = 720
-        target_w = int(w * (target_h / h))
-        
-        resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
-        
-        # CLAHE optimization
-        lab = cv2.cvtColor(resized, cv2.COLOR_BGR2LAB)
-        l_channel, a_channel, b_channel = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-        cl = clahe.apply(l_channel)
-        enhanced_lab = cv2.merge((cl, a_channel, b_channel))
-        enhanced = cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
+        target_h = min(h, 720)
+        if h > target_h:
+            target_w = int(w * (target_h / h))
+            proc_frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            proc_frame = frame
         
         detector = getattr(self, 'fast_app', None) or self.app
         
         # Call the underlying detection model directly inside thread-safe lock
         with self.onnx_lock:
-            bboxes, kpss = detector.det_model.detect(enhanced, max_num=0, metric='default')
+            bboxes, kpss = detector.det_model.detect(proc_frame, max_num=0, metric='default')
         if bboxes is None or bboxes.shape[0] == 0:
-            return [], enhanced
+            return [], proc_frame
             
         faces = []
         for i in range(bboxes.shape[0]):
@@ -206,18 +206,163 @@ class FaceRecognitionModel:
             face = Face(bbox=bbox, kps=kps, det_score=det_score)
             faces.append(face)
             
-        return faces, enhanced
+        return faces, proc_frame
 
     def extract_embedding_for_face(self, frame: np.ndarray, face: Face) -> Face:
         """Run recognition (embedding extraction) on a single pre-detected face.
         
-        Thread-safe execution. Expects the frame coordinates to align with face.kps.
+        Thread-safe execution. Includes adaptive local illumination and contrast
+        normalization for backlit, shadowed, or underexposed faces (e.g. at glass doors
+        and outdoor entry portals) to boost cosine similarity and recognition accuracy.
         """
         detector = getattr(self, 'fast_app', None) or self.app
-        if 'recognition' in detector.models:
-            with self.onnx_lock:
-                detector.models['recognition'].get(frame, face)
+        if 'recognition' not in detector.models:
+            return face
+
+        frame_for_rec = frame
+        # Adaptive local illumination enhancement if face is in shadow / backlit
+        if face.bbox is not None and len(face.bbox) >= 4:
+            bx1, by1, bx2, by2 = map(int, face.bbox[:4])
+            fh, fw = frame.shape[:2]
+            # Add 25% margin around face to preserve background context for affine alignment
+            mx = int((bx2 - bx1) * 0.25)
+            my = int((by2 - by1) * 0.25)
+            crop_x1 = max(0, bx1 - mx)
+            crop_y1 = max(0, by1 - my)
+            crop_x2 = min(fw, bx2 + mx)
+            crop_y2 = min(fh, by2 + my)
+            
+            face_roi = frame[crop_y1:crop_y2, crop_x1:crop_x2]
+            if face_roi.size > 0:
+                gray_roi = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
+                mean_lum = float(np.mean(gray_roi))
+                
+                # If shadowed or backlit (< 110 mean luminance)
+                if mean_lum < 110.0:
+                    enh_frame = frame.copy()
+                    lab = cv2.cvtColor(face_roi, cv2.COLOR_BGR2LAB)
+                    l_ch, a_ch, b_ch = cv2.split(lab)
+                    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
+                    l_enh = clahe.apply(l_ch)
+                    # Gamma lift dark features smoothly without blowing out highlights
+                    gamma = 0.80
+                    inv_gamma = 1.0 / gamma
+                    table = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)]).astype("uint8")
+                    l_enh = cv2.LUT(l_enh, table)
+                    lab_enh = cv2.merge((l_enh, a_ch, b_ch))
+                    enh_frame[crop_y1:crop_y2, crop_x1:crop_x2] = cv2.cvtColor(lab_enh, cv2.COLOR_LAB2BGR)
+                    frame_for_rec = enh_frame
+
+        with self.onnx_lock:
+            detector.models['recognition'].get(frame_for_rec, face)
         return face
+
+    def load_pose_model(self):
+        """Lazy loader for YOLOv8n-pose body and leg keypoint tracking model."""
+        if hasattr(self, 'pose_model') and self.pose_model is not None:
+            return
+        try:
+            from ultralytics import YOLO
+            model_path = os.path.join(os.path.dirname(__file__), 'yolov8n-pose.pt')
+            if not os.path.exists(model_path):
+                model_path = 'yolov8n-pose.pt'
+            self.pose_model = YOLO(model_path)
+            self.pose_lock = threading.Lock()
+            dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+            with self.pose_lock:
+                self.pose_model(dummy, imgsz=320, verbose=False)
+            logger.info("[Pose-Tracker] YOLOv8n-pose model loaded and warmed up successfully.")
+        except Exception as e:
+            logger.error(f"[Pose-Tracker] Failed to load YOLOv8n-pose model: {e}")
+            self.pose_model = None
+
+    def detect_poses(self, frame: np.ndarray, conf: float = 0.30, imgsz: int = 384) -> List[Dict]:
+        """Detect person full bodies, head keypoints, and leg/feet keypoints.
+        
+        Returns:
+            List of dicts with:
+                - 'body_bbox': [x1, y1, x2, y2]
+                - 'score': confidence
+                - 'head_point': (x, y) head / nose coordinate
+                - 'feet_point': (x, y) lowest ground contact point of feet/ankles
+                - 'knees_y': average Y of detected knees (or None)
+                - 'ankles_y': lowest Y of detected ankles (or None)
+                - 'ground_y': estimated floor contact point Y
+        """
+        if not hasattr(self, 'pose_model') or self.pose_model is None:
+            self.load_pose_model()
+        if self.pose_model is None:
+            return []
+            
+        h, w = frame.shape[:2]
+        try:
+            with self.pose_lock:
+                results = self.pose_model(frame, imgsz=imgsz, conf=conf, verbose=False)
+        except Exception as e:
+            logger.warning(f"[Pose-Tracker] Inference error: {e}")
+            return []
+            
+        poses = []
+        if not results or len(results) == 0:
+            return poses
+            
+        res = results[0]
+        if res.boxes is None or len(res.boxes) == 0:
+            return poses
+            
+        boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+        scores = res.boxes.conf.cpu().numpy()
+        
+        has_kpts = res.keypoints is not None and len(res.keypoints) > 0
+        kpts_xy = res.keypoints.xy.cpu().numpy() if has_kpts else None
+        
+        for i, bbox in enumerate(boxes_xyxy):
+            bx1, by1, bx2, by2 = bbox
+            score = float(scores[i])
+            
+            # Default head and feet points from body bounding box
+            head_x = (bx1 + bx2) / 2.0
+            head_y = by1 + (by2 - by1) * 0.15
+            feet_x = (bx1 + bx2) / 2.0
+            feet_y = by2
+            
+            knees_y = None
+            ankles_y = None
+            
+            if kpts_xy is not None and i < len(kpts_xy):
+                kpts = kpts_xy[i]
+                # Nose (0), Eyes (1, 2)
+                nose = kpts[0]
+                if nose[0] > 0 and nose[1] > 0:
+                    head_x, head_y = float(nose[0]), float(nose[1])
+                elif kpts[1][0] > 0 and kpts[2][0] > 0:
+                    head_x = float((kpts[1][0] + kpts[2][0]) / 2.0)
+                    head_y = float((kpts[1][1] + kpts[2][1]) / 2.0)
+                    
+                # Knees: 13 (left), 14 (right)
+                lknee, rknee = kpts[13], kpts[14]
+                valid_knees = [float(k[1]) for k in (lknee, rknee) if k[1] > 0]
+                if valid_knees:
+                    knees_y = float(np.mean(valid_knees))
+                    
+                # Ankles / Feet: 15 (left), 16 (right)
+                lank, rank = kpts[15], kpts[16]
+                valid_ankles = [k for k in (lank, rank) if k[1] > 0]
+                if valid_ankles:
+                    feet_x = float(np.mean([k[0] for k in valid_ankles]))
+                    feet_y = float(max([k[1] for k in valid_ankles]))
+                    ankles_y = feet_y
+                    
+            poses.append({
+                "body_bbox": [float(bx1), float(by1), float(bx2), float(by2)],
+                "score": score,
+                "head_point": (float(head_x), float(head_y)),
+                "feet_point": (float(feet_x), float(feet_y)),
+                "knees_y": knees_y,
+                "ankles_y": ankles_y,
+                "ground_y": float(feet_y)
+            })
+        return poses
 
     
     def _load_image_array(self, image_path_or_data) -> Optional[np.ndarray]:

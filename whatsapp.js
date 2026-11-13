@@ -271,7 +271,24 @@ class WhatsAppManager extends EventEmitter {
       console.log("QR Code received. Generating image...");
       this.clearConnectingTimeout();
       try {
-        this.qrCodeDataUrl = await QRCode.toDataURL(qr);
+        let qrPayload = qr;
+        if (this.client.pupPage) {
+          try {
+            const pageRef = await this.client.pupPage.evaluate(() => {
+              const el = document.querySelector('[data-testid="link-device-qr-code"]') || document.querySelector('[data-ref]');
+              return el ? el.getAttribute('data-ref') : null;
+            });
+            if (pageRef) {
+              qrPayload = pageRef;
+            } else if (!qrPayload.startsWith('http')) {
+              qrPayload = `https://wa.me/settings/linked_devices#${qrPayload}`;
+            }
+          } catch (_) {}
+        } else if (!qrPayload.startsWith('http')) {
+          qrPayload = `https://wa.me/settings/linked_devices#${qrPayload}`;
+        }
+
+        this.qrCodeDataUrl = await QRCode.toDataURL(qrPayload);
         this.status = 'qr';
         const fs = require('fs');
         const path = require('path');
@@ -280,6 +297,34 @@ class WhatsAppManager extends EventEmitter {
         console.log("[WhatsApp] Saved QR code to public/qr.png");
         this.emit('qr', this.qrCodeDataUrl);
         this.emit('status', this.status);
+
+        // Keep QR live: auto-click "Select to reload QR code" button if it ever times out
+        if (!this.qrAutoRefreshInterval) {
+          this.qrAutoRefreshInterval = setInterval(async () => {
+            if (this.status !== 'qr' || !this.client || !this.client.pupPage) {
+              if (this.status !== 'qr' && this.qrAutoRefreshInterval) {
+                clearInterval(this.qrAutoRefreshInterval);
+                this.qrAutoRefreshInterval = null;
+              }
+              return;
+            }
+            try {
+              const clicked = await this.client.pupPage.evaluate(() => {
+                const btn = document.querySelector('button[data-testid="link_device_qr_expired_refresh_button"]') ||
+                            Array.from(document.querySelectorAll('button, div[role="button"]'))
+                              .find(e => (e.innerText || '').toLowerCase().includes('reload qr code'));
+                if (btn) {
+                  btn.click();
+                  return true;
+                }
+                return false;
+              });
+              if (clicked) {
+                console.log("[WhatsApp] Auto-clicked expired QR reload button to maintain live QR.");
+              }
+            } catch (_) {}
+          }, 3000);
+        }
       } catch (err) {
         console.error("QR Code Image generation failed:", err);
       }
@@ -288,6 +333,10 @@ class WhatsAppManager extends EventEmitter {
     // Successfully Authenticated
     this.client.on('authenticated', () => {
       console.log("WhatsApp authenticated successfully!");
+      if (this.qrAutoRefreshInterval) {
+        clearInterval(this.qrAutoRefreshInterval);
+        this.qrAutoRefreshInterval = null;
+      }
       this.clearConnectingTimeout();
       this.status = 'authenticated';
       this.qrCodeDataUrl = null;
@@ -383,6 +432,11 @@ class WhatsAppManager extends EventEmitter {
         this.modalDismissInterval = null;
       }
 
+      if (this.qrAutoRefreshInterval) {
+        clearInterval(this.qrAutoRefreshInterval);
+        this.qrAutoRefreshInterval = null;
+      }
+
       // Clear watchdog timer
       if (this.authReadyTimeout) {
         clearTimeout(this.authReadyTimeout);
@@ -404,6 +458,11 @@ class WhatsAppManager extends EventEmitter {
     this.client.on('disconnected', (reason) => {
       console.log("WhatsApp client disconnected:", reason);
       this.clearConnectingTimeout();
+
+      if (this.qrAutoRefreshInterval) {
+        clearInterval(this.qrAutoRefreshInterval);
+        this.qrAutoRefreshInterval = null;
+      }
 
       // Clear watchdog timer
       if (this.authReadyTimeout) {
