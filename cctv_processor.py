@@ -277,8 +277,8 @@ class CCTVStreamProcessor(threading.Thread):
         # Centroid tracker details (Multi-target face tracking)
         self.tracks = {}  # { track_id: { ... } }
         self.next_track_id = 0
-        self.max_disappeared_seconds = 2.5   # 2.5s after leaving camera field, movement is confirmed
-        self.max_disappeared_unknown = 3.0   # 3.0s for unrecognized targets
+        self.max_disappeared_seconds = 4.5   # 4.5s after leaving camera field, movement is confirmed
+        self.max_disappeared_unknown = 4.0   # 4.0s for unrecognized targets
         self.cooldowns = {}  # { "employee_id_eventtype": timestamp }
         self.cooldown_seconds = 2  # Reduced to 2s for rapid group entries
         
@@ -600,7 +600,7 @@ class CCTVStreamProcessor(threading.Thread):
                             for tid, t in self.tracks.items():
                                 last_leg = t.get("current_leg", t["centroids"][-1])
                                 dist = ((feet_pt[0] - last_leg[0])**2 + (feet_pt[1] - last_leg[1])**2)**0.5
-                                if dist < 120.0:
+                                if dist < 180.0:
                                     est_w = pb[2] - pb[0]
                                     syn_fx1 = int(p["head_point"][0] - est_w * 0.25)
                                     syn_fy1 = int(pb[1])
@@ -724,7 +724,7 @@ class CCTVStreamProcessor(threading.Thread):
             has_emp = bool(self.tracks[tid].get("best_emp_id"))
 
             if not has_emp and frames_active < 2:
-                max_disappear = 3.0
+                max_disappear = 4.0
             else:
                 max_disappear = self.max_disappeared_seconds if has_emp else self.max_disappeared_unknown
 
@@ -785,8 +785,8 @@ class CCTVStreamProcessor(threading.Thread):
                 for t_idx, tc in enumerate(track_centroids):
                     tid = track_ids[t_idx]
                     dt = now - self.tracks[tid]["last_seen_time"]
-                    # If track hasn't been seen for > 1.8 seconds, forbid matching
-                    if dt > 1.8:
+                    # If track hasn't been seen for > 4.5 seconds, forbid matching
+                    if dt > 4.5:
                         cost_matrix[d_idx, t_idx] = 1e6
                     else:
                         cost_matrix[d_idx, t_idx] = np.linalg.norm(dc - np.array(tc, dtype=np.float32))
@@ -806,10 +806,15 @@ class CCTVStreamProcessor(threading.Thread):
             for d_idx, t_idx in assignments:
                 tid = track_ids[t_idx]
                 dt = now - self.tracks[tid]["last_seen_time"]
-                if dt > 1.8:
+                if dt > 4.5:
                     continue  # Track is stale; do not match!
-                dt_capped = min(dt, 1.5)
-                track_threshold = MATCH_THRESHOLD + 100.0 * dt_capped
+                dt_capped = min(dt, 3.5)
+                track_threshold = MATCH_THRESHOLD + 120.0 * dt_capped
+                # If detection matches the track's recognized employee, allow larger matching tolerance
+                track_emp = self.tracks[tid].get("best_emp_id")
+                det_emp = detections[d_idx].get("best_match")
+                if track_emp and det_emp and track_emp == det_emp:
+                    track_threshold *= 1.4
                 if cost_matrix[d_idx, t_idx] < track_threshold:
                     self.update_track(tid, detections[d_idx], now, frame)
                     matched_detections.add(d_idx)
@@ -1482,7 +1487,7 @@ class CCTVStreamProcessor(threading.Thread):
                 door_head = int(h * 0.35)
                 # Doorway corridor: X in [0.30*W, 0.65*W] (filters out seated receptionist on left X < 0.30)
                 in_corridor = (0.30 * w <= curr_leg_x <= 0.65 * w) or (0.30 * w <= curr_x <= 0.65 * w)
-                if in_corridor and track["frames_active"] >= 3:
+                if in_corridor and track["frames_active"] >= 2:
                     # Entry: starts outside/at door (top) and moves into office tiles (bottom)
                     head_entry = (y_start <= door_head + 20 and curr_y >= door_head + 25 and (curr_y - y_start >= 25))
                     leg_entry  = (leg_y_start <= door_y + 15 and curr_leg_y >= door_y + 25 and (curr_leg_y - leg_y_start >= 25))
@@ -1507,7 +1512,7 @@ class CCTVStreamProcessor(threading.Thread):
                 threshold_head = int(h * 0.38)
                 # Doorway portal: X in [0.10*W, 0.52*W]
                 in_corridor = (0.10 * w <= curr_leg_x <= 0.52 * w) or (0.10 * w <= curr_x <= 0.52 * w)
-                if in_corridor and track["frames_active"] >= 3:
+                if in_corridor and track["frames_active"] >= 2:
                     # Exit: emerges from inside glass door (top) onto outside rubber mat (bottom)
                     head_exit = (y_start <= threshold_head + 20 and curr_y >= threshold_head + 25 and (curr_y - y_start >= 25))
                     leg_exit  = (leg_y_start <= threshold_y + 15 and curr_leg_y >= threshold_y + 25 and (curr_leg_y - leg_y_start >= 25))
@@ -1532,7 +1537,7 @@ class CCTVStreamProcessor(threading.Thread):
                 threshold_head = int(h * 0.38) # Head threshold for standing adult entering
                 # Doorway corridor: X in [0.28*W, 0.76*W] (filters out workbench grinder on left X < 0.28)
                 in_corridor = (0.28 * w <= curr_leg_x <= 0.76 * w) or (0.28 * w <= curr_x <= 0.76 * w)
-                if in_corridor and track["frames_active"] >= 3:
+                if in_corridor and track["frames_active"] >= 2:
                     # Entry: starts outside bike parking (top) and moves into workshop (bottom)
                     head_entry = (y_start <= threshold_head + 20 and curr_y >= threshold_head + 25 and (curr_y - y_start >= 25))
                     leg_entry  = (leg_y_start <= threshold_y + 15 and curr_leg_y >= threshold_y + 25 and (curr_leg_y - leg_y_start >= 25))
@@ -1557,7 +1562,7 @@ class CCTVStreamProcessor(threading.Thread):
                 threshold_head = int(h * 0.40) # Head threshold for standing adult exiting
                 # Doorway opening: X in [0.26*W, 0.60*W] (filters out parked motorcycles on sides)
                 in_corridor = (0.26 * w <= curr_leg_x <= 0.60 * w) or (0.26 * w <= curr_x <= 0.60 * w)
-                if in_corridor and track["frames_active"] >= 3:
+                if in_corridor and track["frames_active"] >= 2:
                     # Exit: starts inside workshop (top) and walks out to exterior doorstep (bottom)
                     head_exit = (y_start <= threshold_head + 20 and curr_y >= threshold_head + 25 and (curr_y - y_start >= 25))
                     leg_exit  = (leg_y_start <= threshold_y + 15 and curr_leg_y >= threshold_y + 25 and (curr_leg_y - leg_y_start >= 25))
@@ -1589,7 +1594,7 @@ class CCTVStreamProcessor(threading.Thread):
                     return (dx_line * (pt_y - p1y) - dy_line * (pt_x - p1x)) / line_len
 
                 in_corridor = (0.22 * w <= curr_leg_x <= 0.95 * w) or (0.22 * w <= curr_x <= 0.95 * w)
-                if in_corridor and track["frames_active"] >= 3:
+                if in_corridor and track["frames_active"] >= 2:
                     d_head_start = _dist_g3_entry(x_start, y_start)
                     d_head_curr  = _dist_g3_entry(curr_x, curr_y)
                     d_leg_start  = _dist_g3_entry(leg_x_start, leg_y_start)
@@ -1624,7 +1629,7 @@ class CCTVStreamProcessor(threading.Thread):
                     return (dx_line * (pt_y - q1y) - dy_line * (pt_x - q1x)) / line_len
 
                 in_corridor = (0.15 * w <= curr_leg_x <= 0.65 * w) or (0.15 * w <= x_end <= 0.65 * w)
-                if in_corridor and track["frames_active"] >= 3:
+                if in_corridor and track["frames_active"] >= 2:
                     d_head_start = _dist_g3_exit(x_start, y_start)
                     d_head_curr  = _dist_g3_exit(curr_x, curr_y)
                     d_leg_start  = _dist_g3_exit(leg_x_start, leg_y_start)

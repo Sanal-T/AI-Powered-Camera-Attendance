@@ -98,7 +98,7 @@ class FaceRecognitionModel:
                 allowed_modules=['detection', 'recognition'],
                 providers=providers
             )
-            self.app.prepare(ctx_id=-1, det_size=(1280, 1280), det_thresh=0.35)
+            self.app.prepare(ctx_id=-1, det_size=(640, 640), det_thresh=0.35)
 
             # Fast model for real-time CCTV loop - det_thresh=0.35 eliminates false positive
             # motorcycle, handlebar, and background leaf detections while capturing real human faces.
@@ -107,7 +107,7 @@ class FaceRecognitionModel:
                 allowed_modules=['detection', 'recognition'],
                 providers=providers
             )
-            self.fast_app.prepare(ctx_id=-1, det_size=(1280, 1280), det_thresh=0.35)
+            self.fast_app.prepare(ctx_id=-1, det_size=(640, 640), det_thresh=0.35)
 
             logger.info("InsightFace dual-res model loaded successfully")
         except Exception as e:
