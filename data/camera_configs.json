@@ -4,7 +4,7 @@
     "source": "rtsps://admin:Gateway%40123@192.168.1.240:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
     "site_name": "INTEREXT OFFICE",
     "event_type": "entry",
-    "threshold": 0.38,
+    "threshold": 0.36,
     "invert_direction": false,
     "y_line_percent": null,
     "ignore_roi": null
@@ -14,7 +14,7 @@
     "source": "rtsps://admin:Gateway%40123@192.168.1.241:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
     "site_name": "INTEREXT OFFICE",
     "event_type": "exit",
-    "threshold": 0.38,
+    "threshold": 0.36,
     "invert_direction": false,
     "y_line_percent": null,
     "ignore_roi": null
@@ -24,7 +24,7 @@
     "source": "rtsps://admin:Gateway%40123@192.168.1.242:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
     "site_name": "INTEREXT OFFICE",
     "event_type": "exit",
-    "threshold": 0.38,
+    "threshold": 0.36,
     "invert_direction": false,
     "y_line_percent": null,
     "ignore_roi": null
@@ -34,7 +34,7 @@
     "source": "rtsps://admin:Gateway%40123@192.168.1.243:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
     "site_name": "INTEREXT OFFICE",
     "event_type": "entry",
-    "threshold": 0.38,
+    "threshold": 0.36,
     "invert_direction": false,
     "y_line_percent": null,
     "ignore_roi": null
@@ -44,7 +44,7 @@
     "source": "rtsps://admin:Gateway%40123@192.168.1.244:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
     "site_name": "INTEREXT OFFICE",
     "event_type": "entry",
-    "threshold": 0.38,
+    "threshold": 0.36,
     "invert_direction": false,
     "y_line_percent": null,
     "ignore_roi": null
@@ -54,7 +54,7 @@
     "source": "rtsps://admin:Gateway%40123@192.168.1.245:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
     "site_name": "INTEREXT OFFICE",
     "event_type": "exit",
-    "threshold": 0.38,
+    "threshold": 0.36,
     "invert_direction": false,
     "y_line_percent": null,
     "ignore_roi": null

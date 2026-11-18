@@ -1,8 +1,9 @@
 [
   {
-    "serialized": "144302495809555@lid",
-    "resolvedPhone": null,
-    "isAdmin": false,
-    "isSuperAdmin": false
+    "id": "917510893422",
+    "serialized": "917510893422@c.us",
+    "resolvedPhone": "917510893422",
+    "isAdmin": true,
+    "isSuperAdmin": true
   }
 ]

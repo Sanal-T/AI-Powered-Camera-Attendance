@@ -1628,7 +1628,7 @@ class CCTVStreamProcessor(threading.Thread):
                 def _dist_g3_exit(pt_x, pt_y):
                     return (dx_line * (pt_y - q1y) - dy_line * (pt_x - q1x)) / line_len
 
-                in_corridor = (0.15 * w <= curr_leg_x <= 0.65 * w) or (0.15 * w <= x_end <= 0.65 * w)
+                in_corridor = (0.15 * w <= curr_leg_x <= 0.65 * w) or (0.15 * w <= curr_x <= 0.65 * w)
                 if in_corridor and track["frames_active"] >= 2:
                     d_head_start = _dist_g3_exit(x_start, y_start)
                     d_head_curr  = _dist_g3_exit(curr_x, curr_y)

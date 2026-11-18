@@ -22,6 +22,10 @@ Attendance_Payroll.xlsx.tmp
 data.json.tmp
 public/uploads/
 uploads/
+scratch/
+*.pt
+t_*.mp4
+test.mp4
 
 # Python cache files
 __pycache__/

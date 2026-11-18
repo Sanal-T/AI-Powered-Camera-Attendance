@@ -616,6 +616,20 @@ class Database {
     const customHoursMatch = checkInStr.match(/(\d+(?:\.\d+)?)\s*(?:hour|hours|hr|hrs)?\s*work/i) ||
                              checkOutStr.match(/(\d+(?:\.\d+)?)\s*(?:hour|hours|hr|hrs)?\s*work/i);
 
+    // Guard: If either check-in or check-out is missing and no custom hours text matched, shift is incomplete (0 hours)
+    if (!customHoursMatch && (!checkInTime || !checkOutTime || !checkInStr.trim() || !checkOutStr.trim())) {
+      return {
+        durationMinutes: 0,
+        totalHours: 0.0,
+        regularHours: 0.0,
+        otHours: 0.0,
+        extraHours: 0.0,
+        isHalfDay: false,
+        isFullDay: false,
+        calculatedWage: 0.0
+      };
+    }
+
     // Check if shift falls on a holiday (excluding Sundays)
     if (!customHoursMatch) {
       try {
@@ -654,7 +668,7 @@ class Database {
         const checkIn = new Date(checkInTime);
         const checkOut = new Date(checkOutTime);
         
-        if (!isNaN(checkIn.getTime()) && !isNaN(checkOut.getTime())) {
+        if (checkInTime && checkOutTime && !isNaN(checkIn.getTime()) && !isNaN(checkOut.getTime()) && checkIn.getTime() > 86400000 && checkOut.getTime() > 86400000) {
           // Total decimal hours worked
           let diffMs = checkOut - checkIn;
           
@@ -1376,6 +1390,7 @@ class Database {
       record.isHalfDay = false;
       record.isFullDay = false;
       record.calculatedWage = 0.0;
+      record.isEarlyCheckout = false;
       if (record.status === 'out-for-lunch') {
         // Preserve lunch break state without closing the shift
       } else if (record.status === 'Late Check-in' || record.status === 'late' || record.isLate) {
@@ -1387,6 +1402,18 @@ class Database {
         }
       } else {
         record.status = "checked-in";
+      }
+    } else if (!record.checkIn && record.checkOut) {
+      // Incomplete check-out (missing check-in punch)
+      record.duration = 0;
+      record.regularHours = 0.0;
+      record.otHours = 0.0;
+      record.extraHours = 0.0;
+      record.isHalfDay = false;
+      record.isFullDay = false;
+      record.calculatedWage = 0.0;
+      if (!record.status || record.status === 'completed' || record.status === 'checked-in') {
+        record.status = "Missing Check-in";
       }
     }
 
