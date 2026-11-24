@@ -18,6 +18,10 @@ set "APPDATA=C:\Users\New\AppData\Roaming"
 set "LOCALAPPDATA=C:\Users\New\AppData\Local"
 
 :loop
+if exist "maintenance.lock" (
+    ping 127.0.0.1 -n 3 >nul
+    goto loop
+)
 "%PYTHON_DIR%\python.exe" face_recognition_api.py > face_api_stdout.log 2> face_api_stderr.log
 echo.
 echo [Supervisor] Face Recognition API crashed or exited. Restarting in 5 seconds...

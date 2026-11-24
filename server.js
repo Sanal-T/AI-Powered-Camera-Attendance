@@ -2492,7 +2492,8 @@ app.get('/api/face/health', async (req, res) => {
 
 // Proxy CCTV stream to Python service
 app.get('/api/cctv/stream/:id', (req, res) => {
-  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/stream/${req.params.id}`;
+  const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/stream/${req.params.id}${qs}`;
   const client = targetUrl.startsWith('https') ? require('https') : require('http');
   client.get(targetUrl, (streamRes) => {
     res.writeHead(streamRes.statusCode, streamRes.headers);
@@ -2506,7 +2507,8 @@ app.get('/api/cctv/stream/:id', (req, res) => {
 // Proxy CCTV snapshot to Python service
 app.get('/api/cctv/snapshot/:id', async (req, res) => {
   try {
-    const response = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/snapshot/${req.params.id}`);
+    const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+    const response = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/snapshot/${req.params.id}${qs}`);
     if (response.ok) {
       const buffer = await response.arrayBuffer();
       res.setHeader('Content-Type', response.headers.get('content-type') || 'image/jpeg');
@@ -3014,20 +3016,34 @@ app.post('/api/face/train', async (req, res) => {
   try {
     let imagesDir = req.body.imagesDir;
     if (!imagesDir) {
-      imagesDir = path.join(__dirname, 'uploads', 'face_training');
+      if (fs.existsSync('D:\\Whatsapp Attendance Tracking\\uploads\\face_training')) {
+        imagesDir = 'D:\\Whatsapp Attendance Tracking\\uploads\\face_training';
+      } else {
+        imagesDir = path.join(__dirname, 'uploads', 'face_training');
+      }
       console.log('[API] Using default face training directory:', imagesDir);
     }
     
     const formData = new URLSearchParams();
     formData.append('images_dir', imagesDir);
+    if (req.body.force) {
+      formData.append('force', 'true');
+    }
+    if (req.body.employee_id) {
+      formData.append('employee_id', req.body.employee_id);
+    }
     
     const response = await fetch(`${FACE_RECOGNITION_SERVICE}/api/face/train`, {
       method: 'POST',
       body: formData,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      signal: AbortSignal.timeout(180000) // 3-minute timeout for complete dataset training
     });
     
     const data = await response.json();
+    if (!response.ok) {
+      return res.status(response.status).json(data);
+    }
     res.json(data);
   } catch (err) {
     console.error('[API] Face training error:', err.message);
@@ -3492,7 +3508,8 @@ app.delete('/api/cctv/:id', async (req, res) => {
 // GET CCTV Live MJPEG Stream proxy
 app.get('/api/cctv/stream/:id', (req, res) => {
   const camera_id = req.params.id;
-  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/stream/${camera_id}`;
+  const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/stream/${camera_id}${qs}`;
   
   const proxyReq = http.get(targetUrl, (proxyRes) => {
     res.writeHead(proxyRes.statusCode, proxyRes.headers);
@@ -3515,7 +3532,8 @@ app.get('/api/cctv/stream/:id', (req, res) => {
 // GET CCTV Static Frame Snapshot proxy (resolves browser HTTP/1.1 connection exhaustion)
 app.get('/api/cctv/snapshot/:id', (req, res) => {
   const camera_id = req.params.id;
-  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/snapshot/${camera_id}`;
+  const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/snapshot/${camera_id}${qs}`;
   
   const proxyReq = http.get(targetUrl, (proxyRes) => {
     res.writeHead(proxyRes.statusCode, proxyRes.headers);

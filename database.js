@@ -62,7 +62,14 @@ class Database {
     this.pendingExcelSync = false;
     this.isBatching = false;
     this.batchDb = null;
+    this.saveTimeout = null;
+    this.isSaving = false;
+    this.pendingSave = false;
+    this.lastBackupTime = Date.now();
     this.init();
+
+    process.on('beforeExit', () => this.flushToDiskSync());
+    process.on('exit', () => this.flushToDiskSync());
   }
 
   startTransaction() {
@@ -161,50 +168,91 @@ class Database {
   }
 
   // Write DB atomically to prevent corruption
-  // Cache is updated synchronously (instant reads), file write is async (non-blocking).
-  writeAtomic(data) {
+  // Cache is updated synchronously (instant reads), file write is debounced and async (non-blocking).
+  writeAtomic(data, immediate = false) {
     this.dbCache = data; // Update in-memory cache immediately — reads are instant
     if (this.isBatching) {
       this.batchDb = data;
       return true;
     }
 
-    // Serialize to string first (this is the expensive part for a 10MB file)
-    const serialized = JSON.stringify(data, null, 2);
-
-    // Schedule the actual disk write in the background so it doesn't block the event loop
-    setImmediate(() => {
-      const tempPath = `${DB_PATH}.tmp`;
-      try {
-        fs.writeFileSync(tempPath, serialized, 'utf8');
-        
-        let retries = 5;
-        while (retries > 0) {
-          try {
-            fs.renameSync(tempPath, DB_PATH);
-            break;
-          } catch (renameErr) {
-            retries--;
-            if (retries === 0) throw renameErr;
-            // Brief synchronous wait before retry
-            const start = Date.now();
-            while (Date.now() - start < 50) {}
-          }
-        }
-        
-        // Perform automated periodic backup (10% chance on write to avoid bloat)
-        if (Math.random() < 0.1) {
-          this.createBackup(data);
-        }
-      } catch (err) {
-        console.error("Atomic database write failed:", err);
-        if (fs.existsSync(tempPath)) {
-          try { fs.unlinkSync(tempPath); } catch (e) {}
-        }
+    if (immediate) {
+      if (this.saveTimeout) {
+        clearTimeout(this.saveTimeout);
+        this.saveTimeout = null;
       }
-    });
+      this.flushToDiskSync();
+      return true;
+    }
+
+    // Debounce disk writes to at most once per 1000ms
+    if (!this.saveTimeout) {
+      this.saveTimeout = setTimeout(() => {
+        this.saveTimeout = null;
+        this.flushToDisk();
+      }, 1000);
+    }
 
     return true;
+  }
+
+  flushToDisk() {
+    if (!this.dbCache) return;
+    if (this.isSaving) {
+      this.pendingSave = true;
+      return;
+    }
+    this.isSaving = true;
+
+    const tempPath = `${DB_PATH}.tmp`;
+    const serialized = JSON.stringify(this.dbCache);
+
+    fs.writeFile(tempPath, serialized, 'utf8', (err) => {
+      if (err) {
+        console.error("Atomic database write failed:", err);
+        this.isSaving = false;
+        return;
+      }
+
+      fs.rename(tempPath, DB_PATH, (renameErr) => {
+        this.isSaving = false;
+        if (renameErr) {
+          try {
+            if (fs.existsSync(DB_PATH)) fs.unlinkSync(DB_PATH);
+            fs.renameSync(tempPath, DB_PATH);
+          } catch (e) {
+            console.error("Atomic database rename failed:", e.message);
+          }
+        }
+
+        // Automated periodic backup (hourly)
+        const now = Date.now();
+        if (now - this.lastBackupTime > 3600000) {
+          this.lastBackupTime = now;
+          this.createBackup(this.dbCache);
+        }
+
+        if (this.pendingSave) {
+          this.pendingSave = false;
+          this.flushToDisk();
+        }
+      });
+    });
+  }
+
+  flushToDiskSync() {
+    if (!this.dbCache) return;
+    try {
+      const tempPath = `${DB_PATH}.tmp`;
+      const serialized = JSON.stringify(this.dbCache);
+      fs.writeFileSync(tempPath, serialized, 'utf8');
+      try {
+        if (fs.existsSync(DB_PATH)) fs.unlinkSync(DB_PATH);
+      } catch (e) {}
+      fs.renameSync(tempPath, DB_PATH);
+    } catch (err) {
+      console.error("Atomic database sync write failed:", err);
+    }
   }
 
   // Create a database backup file
@@ -212,20 +260,55 @@ class Database {
     try {
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const backupPath = path.join(BACKUPS_DIR, `data-${timestamp}.json`);
-      fs.writeFileSync(backupPath, JSON.stringify(data, null, 2), 'utf8');
+      fs.writeFileSync(backupPath, JSON.stringify(data), 'utf8');
       
       // Rotate backups: keep only last 5 files
       const files = fs.readdirSync(BACKUPS_DIR)
+        .filter(f => f.startsWith('data-') && f.endsWith('.json'))
         .map(f => ({ name: f, path: path.join(BACKUPS_DIR, f), time: fs.statSync(path.join(BACKUPS_DIR, f)).mtime }))
         .sort((a, b) => b.time - a.time);
       
       if (files.length > 5) {
         for (let i = 5; i < files.length; i++) {
-          fs.unlinkSync(files[i].path);
+          try { fs.unlinkSync(files[i].path); } catch(e) {}
         }
       }
     } catch (err) {
       console.error("Backup creation failed:", err);
+    }
+  }
+
+  archiveHistoricalCameraEvents(events) {
+    if (!events || events.length === 0) return;
+    try {
+      const archiveDir = path.join(BACKUPS_DIR, 'archives');
+      if (!fs.existsSync(archiveDir)) fs.mkdirSync(archiveDir, { recursive: true });
+      const archivePath = path.join(archiveDir, 'cameraEvents_archive.json');
+      let existing = [];
+      if (fs.existsSync(archivePath)) {
+        try { existing = JSON.parse(fs.readFileSync(archivePath, 'utf8')); } catch (e) {}
+      }
+      existing = existing.concat(events);
+      fs.writeFileSync(archivePath, JSON.stringify(existing), 'utf8');
+    } catch (e) {
+      console.warn('[Database] Failed to archive camera events:', e.message);
+    }
+  }
+
+  archiveHistoricalUnknownDetections(events) {
+    if (!events || events.length === 0) return;
+    try {
+      const archiveDir = path.join(BACKUPS_DIR, 'archives');
+      if (!fs.existsSync(archiveDir)) fs.mkdirSync(archiveDir, { recursive: true });
+      const archivePath = path.join(archiveDir, 'unknownDetections_archive.json');
+      let existing = [];
+      if (fs.existsSync(archivePath)) {
+        try { existing = JSON.parse(fs.readFileSync(archivePath, 'utf8')); } catch (e) {}
+      }
+      existing = existing.concat(events);
+      fs.writeFileSync(archivePath, JSON.stringify(existing), 'utf8');
+    } catch (e) {
+      console.warn('[Database] Failed to archive unknown detections:', e.message);
     }
   }
 
@@ -497,6 +580,9 @@ class Database {
     if (!db.processed_message_ids) db.processed_message_ids = [];
     if (!db.processed_message_ids.includes(id)) {
       db.processed_message_ids.push(id);
+      if (db.processed_message_ids.length > 5000) {
+        db.processed_message_ids = db.processed_message_ids.slice(-3000);
+      }
       this.writeAtomic(db);
     }
   }
@@ -504,14 +590,19 @@ class Database {
   saveProcessedMessageIds(ids) {
     const db = this.read();
     if (!db.processed_message_ids) db.processed_message_ids = [];
+    const set = new Set(db.processed_message_ids);
     let updated = false;
     for (const id of ids) {
-      if (!db.processed_message_ids.includes(id)) {
+      if (!set.has(id)) {
         db.processed_message_ids.push(id);
+        set.add(id);
         updated = true;
       }
     }
     if (updated) {
+      if (db.processed_message_ids.length > 5000) {
+        db.processed_message_ids = db.processed_message_ids.slice(-3000);
+      }
       this.writeAtomic(db);
     }
   }
@@ -880,6 +971,11 @@ class Database {
       db.cameraEvents[existingIndex] = { ...db.cameraEvents[existingIndex], ...event };
     } else {
       db.cameraEvents.push(event);
+      if (db.cameraEvents.length > 2500) {
+        const toArchive = db.cameraEvents.slice(0, db.cameraEvents.length - 2000);
+        this.archiveHistoricalCameraEvents(toArchive);
+        db.cameraEvents = db.cameraEvents.slice(-2000);
+      }
     }
 
     this.writeAtomic(db);
@@ -946,6 +1042,11 @@ class Database {
       db.unknownDetections[existingIndex] = { ...db.unknownDetections[existingIndex], ...event };
     } else {
       db.unknownDetections.push(event);
+      if (db.unknownDetections.length > 1000) {
+        const toArchive = db.unknownDetections.slice(0, db.unknownDetections.length - 500);
+        this.archiveHistoricalUnknownDetections(toArchive);
+        db.unknownDetections = db.unknownDetections.slice(-500);
+      }
     }
 
     this.writeAtomic(db);

@@ -172,14 +172,11 @@ def draw_gate_boundary_overlay(frame, cam_name, event_type="entry"):
         cv2.putText(frame, "GATE 1 ENTRY (GLASS DOOR)", (x_left + 5, y_door - 10), 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
     elif is_gate1_exit:
-        crossing_line_y = int(h * 0.55)
-        x_door_left  = int(w * 0.16)
-        x_door_right = int(w * 0.40)
-        cv2.line(frame, (x_door_left, crossing_line_y), (x_door_right, crossing_line_y), (0, 255, 255), 2)
-        cv2.line(frame, (x_door_left, 0), (x_door_left, crossing_line_y), (0, 255, 255), 1)
-        cv2.line(frame, (x_door_right, 0), (x_door_right, crossing_line_y), (0, 255, 255), 1)
-        cv2.putText(frame, "GATE 1 EXIT (RUBBER MAT)", (x_door_left + 5, crossing_line_y - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 2)
+        p1 = (int(0.176 * w), int(0.953 * h))
+        p2 = (int(0.704 * w), int(0.869 * h))
+        cv2.line(frame, p1, p2, (0, 0, 255), 2)
+        cv2.putText(frame, "GATE 1 EXIT (STEP BOUNDARY)", (p1[0] + 5, p1[1] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
     elif is_gate2_entry:
         y_line = int(h * 0.65)
         x_left = int(w * 0.33)
@@ -230,6 +227,157 @@ def draw_gate_boundary_overlay(frame, cam_name, event_type="entry"):
     return frame
 
 
+def draw_live_tracking_overlay(frame, proc_or_tracks, now=None):
+    """
+    Render live face detection boxes, employee identity badges,
+    YOLO11 full-body brackets, ground contact, and motion tracking trails.
+    Thread-safe and supports both CCTVStreamProcessor instance and tracks dict.
+    """
+    if frame is None or proc_or_tracks is None:
+        return frame
+        
+    cur_time = now if now is not None else time.time()
+    h, w = frame.shape[:2]
+    
+    tracks_list = []
+    raw_dets = []
+    raw_time = 0.0
+    
+    if hasattr(proc_or_tracks, "get_active_tracks"):
+        try:
+            tracks_list, raw_dets, raw_time = proc_or_tracks.get_active_tracks()
+        except Exception:
+            tracks_list = []
+    elif isinstance(proc_or_tracks, dict):
+        try:
+            for tid, t in list(proc_or_tracks.items()):
+                last_seen = t.get("last_seen_wall_time", t.get("last_seen_time", 0))
+                if cur_time - last_seen <= 0.45:
+                    tracks_list.append({
+                        "tid": tid,
+                        "emp_id": t.get("best_emp_id"),
+                        "confidence": t.get("best_confidence", 0.0),
+                        "centroids": list(t.get("centroids", [])),
+                        "bboxes": list(t.get("bboxes", [])),
+                        "body_bboxes": list(t.get("body_bboxes", [])),
+                        "current_leg": t.get("current_leg"),
+                        "last_seen": last_seen,
+                        "age": cur_time - last_seen
+                    })
+        except Exception:
+            pass
+
+    # ── 1. If active tracks exist, draw high-definition tracking HUD ──
+    for t in tracks_list:
+        tid = t.get("tid")
+        emp_id = t.get("emp_id")
+        conf = t.get("confidence", 0.0)
+        is_recognized = bool(emp_id and conf >= 0.35)
+        
+        # Suppress stationary non-employee tracks (e.g. parked motorcycles/scooters)
+        if t.get("is_stationary", False) and not is_recognized:
+            continue
+        
+        # 1a. Motion Trajectory Trail (glowing path of walking centroids)
+        centroids = t.get("centroids", [])
+        if len(centroids) >= 2:
+            pts = [c for c in centroids[-15:] if c is not None]
+            for i in range(1, len(pts)):
+                c1 = (int(pts[i-1][0]), int(pts[i-1][1]))
+                c2 = (int(pts[i][0]), int(pts[i][1]))
+                alpha = i / len(pts)
+                color = (int(255 * alpha), int(210 * alpha), int(30 * (1 - alpha)))
+                thickness = 1 if i < len(pts) // 2 else 2
+                cv2.line(frame, c1, c2, color, thickness)
+                if i == len(pts) - 1:
+                    cv2.circle(frame, c2, 4, (0, 255, 255), -1)
+
+        # 1b. YOLO11 Body Tracking Bounding Box & Corner Brackets
+        body_bboxes = t.get("body_bboxes", [])
+        if body_bboxes:
+            bx1, by1, bx2, by2 = map(int, body_bboxes[-1])
+            bx1, by1 = max(0, bx1), max(0, by1)
+            bx2, by2 = min(w, bx2), min(h, by2)
+            
+            if (bx2 - bx1) > 20 and (by2 - by1) > 30:
+                body_color = (0, 235, 120) if is_recognized else (255, 200, 0)
+                # Full sleek bounding box
+                cv2.rectangle(frame, (bx1, by1), (bx2, by2), body_color, 2)
+                
+                # Corner accent lines (thickness 3) for premium HUD appearance
+                d_len = min(22, (bx2 - bx1) // 4, (by2 - by1) // 4)
+                cv2.line(frame, (bx1, by1), (bx1 + d_len, by1), body_color, 3)
+                cv2.line(frame, (bx1, by1), (bx1, by1 + d_len), body_color, 3)
+                cv2.line(frame, (bx2, by1), (bx2 - d_len, by1), body_color, 3)
+                cv2.line(frame, (bx2, by1), (bx2, by1 + d_len), body_color, 3)
+                cv2.line(frame, (bx1, by2), (bx1 + d_len, by2), body_color, 3)
+                cv2.line(frame, (bx1, by2), (bx1, by2 - d_len), body_color, 3)
+                cv2.line(frame, (bx2, by2), (bx2 - d_len, by2), body_color, 3)
+                cv2.line(frame, (bx2, by2), (bx2, by2 - d_len), body_color, 3)
+                
+                # Small YOLO badge on upper corner
+                yolo_tag = f" YOLO11 #{tid} "
+                (yt_w, yt_h), _ = cv2.getTextSize(yolo_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+                cv2.rectangle(frame, (bx1, max(0, by1 - yt_h - 4)), (bx1 + yt_w, by1), body_color, -1)
+                cv2.putText(frame, yolo_tag, (bx1, by1 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 0, 0), 1, cv2.LINE_AA)
+                
+                # Ground contact marker (feet_point)
+                curr_leg = t.get("current_leg")
+                if curr_leg:
+                    lx, ly = int(curr_leg[0]), int(curr_leg[1])
+                    if 0 <= lx < w and 0 <= ly < h:
+                        cv2.circle(frame, (lx, ly), 5, (0, 255, 255), -1)
+                        cv2.circle(frame, (lx, ly), 9, (255, 200, 0), 1)
+
+        # 1c. Face Bounding Box & Recognition Name Tag (Only draw if recognized or real face detected)
+        has_face = t.get("has_real_face", False) or is_recognized
+        face_bboxes = t.get("bboxes", [])
+        if has_face and face_bboxes:
+            fx1, fy1, fx2, fy2 = map(int, face_bboxes[-1])
+            fx1, fy1 = max(0, fx1), max(0, fy1)
+            fx2, fy2 = min(w, fx2), min(h, fy2)
+            
+            if (fx2 - fx1) > 12 and (fy2 - fy1) > 12:
+                if is_recognized:
+                    face_color = (0, 255, 70)   # Vivid Emerald Green
+                    label_text = f" {emp_id.replace('_', ' ').title()} ({conf*100:.0f}%) "
+                else:
+                    face_color = (0, 180, 255)  # Bright Amber / Gold
+                    label_text = f" Person #{tid} "
+                
+                # Face Box
+                cv2.rectangle(frame, (fx1, fy1), (fx2, fy2), face_color, 2)
+                
+                # Text Badge above face
+                (txt_w, txt_h), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+                lbl_y1 = max(0, fy1 - txt_h - 8)
+                lbl_y2 = fy1
+                lbl_x1 = fx1
+                lbl_x2 = min(w, fx1 + txt_w + 4)
+                
+                cv2.rectangle(frame, (lbl_x1, lbl_y1), (lbl_x2, lbl_y2), face_color, -1)
+                cv2.putText(frame, label_text, (lbl_x1 + 2, lbl_y2 - 3), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+
+    # ── 2. Direct Instant Fallback: If no tracks active, render fresh raw detections ──
+    if not tracks_list and raw_dets and (cur_time - raw_time <= 0.40):
+        for rd in raw_dets:
+            pb = rd.get("body_bbox")
+            if pb:
+                bx1, by1, bx2, by2 = map(int, pb)
+                cv2.rectangle(frame, (max(0, bx1), max(0, by1)), (min(w, bx2), min(h, by2)), (255, 200, 0), 2)
+                cv2.putText(frame, " YOLO11 Body ", (max(0, bx1), max(18, by1 - 4)), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 255), 1, cv2.LINE_AA)
+            fb = rd.get("bbox")
+            if fb is not None:
+                fx1, fy1, fx2, fy2 = map(int, fb)
+                cv2.rectangle(frame, (max(0, fx1), max(0, fy1)), (min(w, fx2), min(h, fy2)), (0, 180, 255), 2)
+                cv2.putText(frame, " Face Detected ", (max(0, fx1), max(18, fy1 - 4)), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 255), 1, cv2.LINE_AA)
+
+    return frame
+
+
 # ==========================================================================
 # CCTV STREAM PROCESSOR WITH ADVANCED SEQUENCE STATE MACHINE
 # ==========================================================================
@@ -265,8 +413,8 @@ class CCTVStreamProcessor(threading.Thread):
         self._frame_ring_size = 64
         self._frame_ring_lock = threading.Lock()
 
-        # Rolling continuous video buffer for smooth 4-6 second MP4 clips (300-450 frames @ 10 FPS = 30-45s window)
-        self.video_ring = deque(maxlen=450)
+        # Rolling continuous video buffer for smooth 4-6 second MP4 clips (60-70 frames @ 10 FPS = 6-7s window)
+        self.video_ring = deque(maxlen=70)
         self.video_ring_lock = threading.Lock()
         self._last_video_frame_time = 0.0
 
@@ -276,6 +424,9 @@ class CCTVStreamProcessor(threading.Thread):
 
         # Centroid tracker details (Multi-target face tracking)
         self.tracks = {}  # { track_id: { ... } }
+        self.tracks_lock = threading.RLock()
+        self.latest_raw_detections = []
+        self.latest_raw_detections_time = 0.0
         self.next_track_id = 0
         self.max_disappeared_seconds = 4.5   # 4.5s after leaving camera field, movement is confirmed
         self.max_disappeared_unknown = 4.0   # 4.0s for unrecognized targets
@@ -297,6 +448,32 @@ class CCTVStreamProcessor(threading.Thread):
                 self.source = int(source)
         except Exception:
             pass
+
+    def get_active_tracks(self):
+        """Thread-safe snapshot of active tracks and recent detections for live HUD rendering."""
+        with self.tracks_lock:
+            res = []
+            now = time.time()
+            for tid, t in self.tracks.items():
+                last_seen = t.get("last_seen_wall_time", t.get("last_seen_time", 0))
+                # Only render targets active within the last 0.45 seconds (prevents lagging ghost boxes)
+                if now - last_seen <= 0.45:
+                    res.append({
+                        "tid": tid,
+                        "emp_id": t.get("best_emp_id"),
+                        "confidence": t.get("best_confidence", 0.0),
+                        "centroids": list(t.get("centroids", [])),
+                        "bboxes": [b.copy() if hasattr(b, "copy") else list(b) for b in t.get("bboxes", [])],
+                        "body_bboxes": [b.copy() if hasattr(b, "copy") else list(b) for b in t.get("body_bboxes", [])],
+                        "current_leg": t.get("current_leg"),
+                        "last_seen": last_seen,
+                        "age": now - last_seen,
+                        "is_stationary": t.get("is_stationary", False),
+                        "has_real_face": t.get("has_real_face", False),
+                        "motion_verified": t.get("motion_verified", False)
+                    })
+            raw_dets = [dict(d) for d in self.latest_raw_detections]
+            return res, raw_dets, self.latest_raw_detections_time
 
     def check_correlation_mode(self):
         # Disable Dual-Camera Correlation Mode completely to prevent silent skips and drops.
@@ -346,39 +523,26 @@ class CCTVStreamProcessor(threading.Thread):
                             time.sleep(3.0)
                             continue
 
-                    # Fast grab to check for frames and drain socket backlog
-                    t_grab_start = time.time()
-                    ret = cap.grab()
-                    if ret:
-                        # If packets are returning instantly (<15ms), they are from internal socket backlog.
-                        # Drain up to 80 backlogged frames to jump directly to the live camera head!
-                        drain_count = 0
-                        while (time.time() - t_grab_start) < 0.015 and drain_count < 80:
-                            t_prev = time.time()
-                            next_ret = cap.grab()
-                            if not next_ret:
-                                break
-                            ret = next_ret
-                            drain_count += 1
-                            t_grab_start = t_prev
+                    # Grab latest frame from video source
+                    ret, frame = cap.read()
+                    if ret and frame is not None:
+                        now_v = time.time()
+                        self.latest_frame = frame
+                        self.latest_frame_time = now_v
+                        last_frame_time = now_v
 
-                        # Decode the live frame
-                        ret_dec, frame = cap.retrieve()
-                        if ret_dec and frame is not None:
-                            now_v = time.time()
-                            self.latest_frame = frame
-                            self.latest_frame_time = now_v
-                            last_frame_time = now_v
-
-                            # Downscale and store in rolling continuous video ring at ~10 FPS
-                            if now_v - self._last_video_frame_time >= 0.09:
-                                self._last_video_frame_time = now_v
-                                h_orig, w_orig = frame.shape[:2]
-                                v_w = 640
-                                v_h = int(h_orig * (640 / w_orig))
-                                v_frame = cv2.resize(frame, (v_w, v_h), interpolation=cv2.INTER_LINEAR)
-                                with self.video_ring_lock:
-                                    self.video_ring.append((now_v, v_frame))
+                        # Store in rolling video ring: at 10 FPS when tracks exist, 1 FPS when idle
+                        need_record = (len(self.tracks) > 0)
+                        min_rec_interval = 0.10 if need_record else 1.0
+                        if now_v - self._last_video_frame_time >= min_rec_interval:
+                            self._last_video_frame_time = now_v
+                            h_orig, w_orig = frame.shape[:2]
+                            v_w = 640
+                            v_h = int(h_orig * (640 / w_orig))
+                            v_frame = cv2.resize(frame, (v_w, v_h), interpolation=cv2.INTER_LINEAR)
+                            with self.video_ring_lock:
+                                self.video_ring.append((now_v, v_frame))
+                        time.sleep(0.01)
                     else:
                         if time.time() - last_frame_time > 5.0:
                             logger.warning(f"[{self.name}] RTSP stream inactive for 5s. Reconnecting...")
@@ -438,15 +602,21 @@ class CCTVStreamProcessor(threading.Thread):
                         time.sleep(0.05)
                         continue
 
-                    # Adaptive frame skip:
-                    #   0 active tracks  → process every 3rd frame  (save CPU when idle)
-                    #   1+ active tracks → process every frame      (max accuracy when busy)
-                    n_tracks = len(self.tracks)
-                    skip = 3 if n_tracks == 0 else 1
-                    frame_counter += 1
-                    if frame_counter % skip != 0:
-                        time.sleep(0.01)
+                    # Prevent re-inferencing on the exact same grabbed frame
+                    if frame_time == getattr(self, "_last_proc_frame_time", 0.0):
+                        time.sleep(0.02)
                         continue
+                    self._last_proc_frame_time = frame_time
+
+                    # Strict FPS pacing: 10 FPS with active tracks/people (100ms), 3.5 FPS when empty (280ms)
+                    min_interval = 0.10 if (len(self.tracks) > 0 or getattr(self, '_had_active_pose', False)) else 0.28
+                    now_t = time.time()
+                    elapsed = now_t - getattr(self, "_last_infer_t", 0.0)
+                    if elapsed < min_interval:
+                        time.sleep(min_interval - elapsed)
+                    else:
+                        time.sleep(0.01)  # Always yield CPU time-slice to OS
+                    self._last_infer_t = time.time()
 
                     # Store frame in shared ring buffer (no copy — ring holds references)
                     with self._frame_ring_lock:
@@ -458,29 +628,35 @@ class CCTVStreamProcessor(threading.Thread):
                         self._frame_ring_idx += 1
                         ring_ref_idx = idx  # tracker will use this index
 
-                    # Detect all faces via fast detector
+                    # Ultra-fast YOLO11n-pose DirectML GPU engine (~7.8ms on RTX 5060)
                     h, w = frame.shape[:2]
-                    raw_faces, proc_frame = self.model.detect_faces(frame)
+                    raw_poses = self.model.detect_poses(frame, conf=0.38, imgsz=480)
+                    
+                    # Filter out poses that are entirely within ignore_roi (e.g. receptionist desk)
+                    active_poses = []
+                    for p in raw_poses:
+                        hp = p["head_point"]
+                        in_ignore = False
+                        if self.ignore_roi:
+                            for box in self.ignore_roi:
+                                rx1, ry1, rx2, ry2 = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+                                if rx1 <= hp[0] <= rx2 and ry1 <= hp[1] <= ry2:
+                                    in_ignore = True
+                                    break
+                        if not in_ignore:
+                            active_poses.append(p)
+                    self._had_active_pose = (len(active_poses) > 0)
 
-                    proc_h, proc_w = proc_frame.shape[:2]
-                    scale_x = w / proc_w
-                    scale_y = h / proc_h
-
-                    # Detect full-body poses and leg keypoints when faces or active tracks exist
-                    # Rate-limited to every 3rd frame to eliminate CPU lock contention across 6 cameras.
-                    raw_poses = []
-                    should_run_pose = (len(raw_faces) > 0 or len(self.tracks) > 0) and (frame_counter % 3 == 0)
-                    if should_run_pose:
-                        raw_poses = self.model.detect_poses(proc_frame, conf=0.25, imgsz=320)
-                        for p in raw_poses:
-                            p["head_point"] = (int(p["head_point"][0] * scale_x), int(p["head_point"][1] * scale_y))
-                            p["feet_point"] = (int(p["feet_point"][0] * scale_x), int(p["feet_point"][1] * scale_y))
-                            if p["knees_y"] is not None:
-                                p["knees_y"] = p["knees_y"] * scale_y
-                            if p["ankles_y"] is not None:
-                                p["ankles_y"] = p["ankles_y"] * scale_y
-                            pb = p["body_bbox"]
-                            p["body_bbox"] = [int(pb[0] * scale_x), int(pb[1] * scale_y), int(pb[2] * scale_x), int(pb[3] * scale_y)]
+                    # DirectML GPU Face Detection (~8.8ms on RTX 5060)
+                    # Triggered whenever non-ignored active people are in view
+                    raw_faces = []
+                    proc_frame = frame
+                    scale_x, scale_y = 1.0, 1.0
+                    if len(active_poses) > 0:
+                        raw_faces, proc_frame = self.model.detect_faces(frame)
+                        proc_h, proc_w = proc_frame.shape[:2]
+                        scale_x = w / proc_w
+                        scale_y = h / proc_h
 
                     detections = []
                     matched_pose_indices = set()
@@ -498,17 +674,21 @@ class CCTVStreamProcessor(threading.Thread):
                         cy_scaled = int((y1_scaled + y2_scaled) / 2)
                         bbox_scaled = np.array([x1_scaled, y1_scaled, x2_scaled, y2_scaled], dtype=np.float32)
 
-                        # Match face to corresponding body and leg pose
+                        # Match face to corresponding body and leg pose (closest head point to face center)
                         best_p = None
                         best_p_idx = -1
+                        min_head_dist = float('inf')
                         for p_idx, p in enumerate(raw_poses):
                             if p_idx in matched_pose_indices:
                                 continue
                             pb = p["body_bbox"]
                             if (pb[0] - 40 <= cx_scaled <= pb[2] + 40) and (pb[1] - 40 <= cy_scaled <= pb[1] + (pb[3] - pb[1]) * 0.55):
-                                best_p = p
-                                best_p_idx = p_idx
-                                break
+                                hp = p.get("head_point", ((pb[0]+pb[2])/2, pb[1]))
+                                dist = ((hp[0] - cx_scaled)**2 + (hp[1] - cy_scaled)**2)**0.5
+                                if dist < min_head_dist:
+                                    min_head_dist = dist
+                                    best_p = p
+                                    best_p_idx = p_idx
                         
                         if best_p is not None:
                             matched_pose_indices.add(best_p_idx)
@@ -597,41 +777,112 @@ class CCTVStreamProcessor(threading.Thread):
                                 continue
                             pb = p["body_bbox"]
                             feet_pt = p["feet_point"]
+                            best_tid = None
+                            min_pose_dist = float('inf')
                             for tid, t in self.tracks.items():
+                                # Do not steal identity from a track if another detection already matched it this frame
                                 last_leg = t.get("current_leg", t["centroids"][-1])
                                 dist = ((feet_pt[0] - last_leg[0])**2 + (feet_pt[1] - last_leg[1])**2)**0.5
-                                if dist < 180.0:
-                                    est_w = pb[2] - pb[0]
-                                    syn_fx1 = int(p["head_point"][0] - est_w * 0.25)
-                                    syn_fy1 = int(pb[1])
-                                    syn_fx2 = int(p["head_point"][0] + est_w * 0.25)
-                                    syn_fy2 = int(pb[1] + (pb[3] - pb[1]) * 0.25)
-                                    detections.append({
-                                        "bbox": np.array([syn_fx1, syn_fy1, syn_fx2, syn_fy2], dtype=np.float32),
-                                        "centroid": (int(p["head_point"][0]), int(p["head_point"][1])),
-                                        "head_point": p["head_point"],
-                                        "feet_point": p["feet_point"],
-                                        "knees_y": p["knees_y"],
-                                        "ankles_y": p["ankles_y"],
-                                        "body_bbox": p["body_bbox"],
-                                        "emp_id": t.get("best_emp_id"),
-                                        "confidence": t.get("best_confidence", 0.0),
-                                        "best_match": t.get("best_emp_id"),
-                                        "best_score": t.get("best_confidence", 0.0),
-                                        "liveness": True,
-                                        "roi_ignored": False,
-                                        "ring_idx": ring_ref_idx,
-                                        "face_obj": None,
-                                        "enhanced_frame": proc_frame,
-                                    })
-                                    matched_pose_indices.add(p_idx)
-                                    break
+                                if dist < 85.0 and dist < min_pose_dist:
+                                    min_pose_dist = dist
+                                    best_tid = tid
+
+                            if best_tid is not None:
+                                t = self.tracks[best_tid]
+                                est_w = pb[2] - pb[0]
+                                syn_fx1 = int(p["head_point"][0] - est_w * 0.25)
+                                syn_fy1 = int(pb[1])
+                                syn_fx2 = int(p["head_point"][0] + est_w * 0.25)
+                                syn_fy2 = int(pb[1] + (pb[3] - pb[1]) * 0.25)
+                                detections.append({
+                                    "bbox": np.array([syn_fx1, syn_fy1, syn_fx2, syn_fy2], dtype=np.float32),
+                                    "centroid": (int(p["head_point"][0]), int(p["head_point"][1])),
+                                    "head_point": p["head_point"],
+                                    "feet_point": p["feet_point"],
+                                    "knees_y": p["knees_y"],
+                                    "ankles_y": p["ankles_y"],
+                                    "body_bbox": p["body_bbox"],
+                                    "emp_id": t.get("best_emp_id"),
+                                    "confidence": t.get("best_confidence", 0.0),
+                                    "best_match": t.get("best_emp_id"),
+                                    "best_score": t.get("best_confidence", 0.0),
+                                    "liveness": True,
+                                    "roi_ignored": False,
+                                    "ring_idx": ring_ref_idx,
+                                    "face_obj": None,
+                                    "enhanced_frame": proc_frame,
+                                })
+                                matched_pose_indices.add(p_idx)
+
+                    # ── Register remaining unmatched YOLO11 poses as person tracks ──
+                    # Ensures people entering with their back turned or looking at phones
+                    # are immediately detected, motion-tracked, and located across the workplace!
+                    if len(raw_poses) > len(matched_pose_indices):
+                        for p_idx, p in enumerate(raw_poses):
+                            if p_idx in matched_pose_indices:
+                                continue
+                            pb = p["body_bbox"]
+                            hp = p["head_point"]
+                            fp = p["feet_point"]
+                            
+                            # Check ROI ignore
+                            roi_ignored = False
+                            if self.ignore_roi:
+                                for box in self.ignore_roi:
+                                    rx1, ry1, rx2, ry2 = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+                                    if rx1 <= hp[0] <= rx2 and ry1 <= hp[1] <= ry2:
+                                        roi_ignored = True
+                                        break
+                            if roi_ignored:
+                                continue
+
+                            est_w = pb[2] - pb[0]
+                            syn_fx1 = int(hp[0] - est_w * 0.25)
+                            syn_fy1 = int(pb[1])
+                            syn_fx2 = int(hp[0] + est_w * 0.25)
+                            syn_fy2 = int(pb[1] + (pb[3] - pb[1]) * 0.30)
+                            
+                            detections.append({
+                                "bbox": np.array([syn_fx1, syn_fy1, syn_fx2, syn_fy2], dtype=np.float32),
+                                "centroid": (int(hp[0]), int(hp[1])),
+                                "head_point": hp,
+                                "feet_point": fp,
+                                "knees_y": p.get("knees_y"),
+                                "ankles_y": p.get("ankles_y"),
+                                "body_bbox": pb,
+                                "emp_id": None,
+                                "confidence": 0.0,
+                                "best_match": None,
+                                "best_score": 0.0,
+                                "liveness": True,
+                                "roi_ignored": False,
+                                "ring_idx": ring_ref_idx,
+                                "face_obj": None,
+                                "enhanced_frame": proc_frame,
+                            })
+                            matched_pose_indices.add(p_idx)
+
+                    # Store latest raw detections for zero-latency live HUD overlay
+                    with self.tracks_lock:
+                        self.latest_raw_detections = [
+                            {
+                                "bbox": det["bbox"].copy() if hasattr(det["bbox"], "copy") else list(det["bbox"]),
+                                "body_bbox": list(det["body_bbox"]) if det.get("body_bbox") else None,
+                                "emp_id": det.get("emp_id"),
+                                "confidence": det.get("confidence", 0.0),
+                                "centroid": det.get("centroid"),
+                                "feet_point": det.get("feet_point"),
+                            }
+                            for det in detections
+                        ]
+                        self.latest_raw_detections_time = time.time()
 
                     # Push to queue (non-blocking: drop if tracker hasn't consumed yet)
                     try:
                         self._detection_queue.put_nowait((detections, ring_ref_idx, frame, frame_time))
                     except queue.Full:
                         pass  # Tracker is behind; drop this batch — next frame will be fresher
+                    time.sleep(0.02)
 
                 except Exception as e:
                     logger.error(f"[{self.name}] Error in inference loop: {e}")
@@ -723,7 +974,10 @@ class CCTVStreamProcessor(threading.Thread):
             frames_active = self.tracks[tid].get("frames_active", 0)
             has_emp = bool(self.tracks[tid].get("best_emp_id"))
 
-            if not has_emp and frames_active < 2:
+            # Rapidly drop stationary unidentified objects (parked bikes/scooters)
+            if self.tracks[tid].get("is_stationary", False) and not has_emp:
+                max_disappear = 1.0
+            elif not has_emp and frames_active < 2:
                 max_disappear = 4.0
             else:
                 max_disappear = self.max_disappeared_seconds if has_emp else self.max_disappeared_unknown
@@ -777,11 +1031,12 @@ class CCTVStreamProcessor(threading.Thread):
                     diag = ((bb[2] - bb[0]) ** 2 + (bb[3] - bb[1]) ** 2) ** 0.5
                     diags.append(diag)
                 avg_diag = float(np.mean(diags))
-                MATCH_THRESHOLD = max(90.0, avg_diag * 0.65)
+                MATCH_THRESHOLD = max(110.0, avg_diag * 0.85)
 
             cost_matrix = np.zeros((len(detections), len(track_ids)), dtype=np.float32)
             for d_idx, det in enumerate(detections):
                 dc = np.array(det["centroid"], dtype=np.float32)
+                db = det.get("body_bbox")
                 for t_idx, tc in enumerate(track_centroids):
                     tid = track_ids[t_idx]
                     dt = now - self.tracks[tid]["last_seen_time"]
@@ -789,7 +1044,23 @@ class CCTVStreamProcessor(threading.Thread):
                     if dt > 4.5:
                         cost_matrix[d_idx, t_idx] = 1e6
                     else:
-                        cost_matrix[d_idx, t_idx] = np.linalg.norm(dc - np.array(tc, dtype=np.float32))
+                        dist = float(np.linalg.norm(dc - np.array(tc, dtype=np.float32)))
+                        # Incorporate Body IoU bonus to guarantee persistent tracking during fast walking
+                        tb = self.tracks[tid].get("body_bboxes", [])[-1] if self.tracks[tid].get("body_bboxes") else None
+                        if db and tb:
+                            ix1 = max(db[0], tb[0])
+                            iy1 = max(db[1], tb[1])
+                            ix2 = min(db[2], tb[2])
+                            iy2 = min(db[3], tb[3])
+                            iw = max(0, ix2 - ix1)
+                            ih = max(0, iy2 - iy1)
+                            inter = iw * ih
+                            area_d = max(1, (db[2] - db[0]) * (db[3] - db[1]))
+                            area_t = max(1, (tb[2] - tb[0]) * (tb[3] - tb[1]))
+                            union = area_d + area_t - inter
+                            iou = inter / union if union > 0 else 0.0
+                            dist = max(0.0, dist - (iou * 180.0))
+                        cost_matrix[d_idx, t_idx] = dist
 
             if _HAS_SCIPY:
                 row_ind, col_ind = linear_sum_assignment(cost_matrix)
@@ -861,7 +1132,7 @@ class CCTVStreamProcessor(threading.Thread):
         
         logger.info(f"[{self.name}] [Register Track] Attempting track {tid} registration. bbox size: {w_box}x{h_box}, face_obj exists: {face_obj is not None}")
         
-        if face_obj is not None and w_box >= 15 and h_box >= 15:
+        if face_obj is not None and w_box >= 18 and h_box >= 18:
             face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
             if face_obj.embedding is not None and self.model.embeddings_db:
                 embedding = face_obj.embedding / np.linalg.norm(face_obj.embedding)
@@ -921,8 +1192,11 @@ class CCTVStreamProcessor(threading.Thread):
             "confidence": det["confidence"],
             "frames_active": 1,
             "last_seen_time": now,
+            "last_seen_wall_time": time.time(),
             "liveness_passed": det["liveness"],
             "motion_verified": False,
+            "has_real_face": bool(face_obj is not None),
+            "is_stationary": False,
             
             # Sequence state tracker variables
             "approaching": False,
@@ -938,8 +1212,10 @@ class CCTVStreamProcessor(threading.Thread):
             "best_frame": frame.copy() if frame is not None else None,
             "best_ring_ref": ring_ref,
             "best_bbox": det["bbox"],
+            "best_body_bbox": det.get("body_bbox"),
             "best_recognized_frame": frame.copy() if (best_match and best_score >= self.threshold and frame is not None) else None,
             "best_recognized_bbox": det["bbox"] if (best_match and best_score >= self.threshold) else None,
+            "best_recognized_body_bbox": det.get("body_bbox") if (best_match and best_score >= self.threshold) else None,
             "best_confidence_max": best_score if (best_match and best_score >= self.threshold) else 0.0,
             "best_recognized_time": now if (best_match and best_score >= self.threshold) else None,
             "best_frame_time": now,
@@ -1094,24 +1370,30 @@ class CCTVStreamProcessor(threading.Thread):
                     crossing_dir = "exit"
                     crossing_point = (int(curr_leg_x), door_y)
 
-        # 2. Gate 1 Exit
+        # 2. Gate 1 Exit (Porch step boundary - employees calling/standing on porch are NOT marked as exit)
         elif is_gate1_exit:
-            threshold_y = int(h * 0.55)
-            threshold_head = int(h * 0.38)
-            in_corridor = (0.10 * w <= curr_leg_x <= 0.52 * w) or (0.10 * w <= x_end <= 0.52 * w)
+            p1x, p1y = 0.176 * w, 0.953 * h
+            p2x, p2y = 0.704 * w, 0.869 * h
+            dx = p2x - p1x
+            dy = p2y - p1y
+            line_len = max((dx**2 + dy**2)**0.5, 1.0)
+            
+            # Signed distance: d < 0 is on porch (standing/calling); d > 0 is outside (stepped down)
+            d_leg_start = (dx * (leg_y_start - p1y) - dy * (leg_x_start - p1x)) / line_len
+            d_leg_curr  = (dx * (leg_y_end - p1y)   - dy * (curr_leg_x - p1x)) / line_len
+            
+            in_corridor = (0.10 * w <= curr_leg_x <= 0.75 * w) or (0.10 * w <= x_end <= 0.75 * w)
             if in_corridor:
-                # Exit: emerges from inside glass door (top) onto outside rubber mat (bottom)
-                if (y_start <= threshold_head + 20 and y_end >= threshold_head + 25 and (y_end - y_start >= 25)) or \
-                   (leg_y_start <= threshold_y + 15 and leg_y_end >= threshold_y + 25 and (leg_y_end - leg_y_start >= 25)):
+                # Exit (top-to-bottom): leaves porch (d < 0) and steps down past red line (d > 0)
+                if d_leg_start <= -15 and d_leg_curr >= +10 and (d_leg_curr - d_leg_start >= 25):
                     crossed = True
                     crossing_dir = "exit"
-                    crossing_point = (int(curr_leg_x), threshold_y)
-                # Entry: steps from outside rubber mat (bottom) into glass door (top)
-                elif (y_start >= threshold_head + 25 and y_end <= threshold_head - 15 and (y_start - y_end >= 25)) or \
-                     (leg_y_start >= threshold_y + 25 and leg_y_end <= threshold_y - 15 and (leg_y_start - leg_y_end >= 25)):
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
+                # Entry (bottom-to-top): steps from ground up onto porch
+                elif d_leg_start >= +15 and d_leg_curr <= -10 and (d_leg_start - d_leg_curr >= 25):
                     crossed = True
                     crossing_dir = "entry"
-                    crossing_point = (int(curr_leg_x), threshold_y)
+                    crossing_point = (int(curr_leg_x), int(leg_y_end))
 
         # 3. Gate 2 Entry
         elif is_gate2_entry:
@@ -1263,6 +1545,20 @@ class CCTVStreamProcessor(threading.Thread):
         # Calculate time gap before updating last_seen_time
         dt = now - track["last_seen_time"]
         track["last_seen_time"] = now
+        track["last_seen_wall_time"] = time.time()
+        
+        # Track motion displacement from origin to filter out stationary parked bikes/objects
+        x_orig = track.get("x_start_original", track["centroids"][0][0])
+        y_orig = track.get("y_start_original", track["centroids"][0][1])
+        disp = ((curr_centroid[0] - x_orig)**2 + (curr_centroid[1] - y_orig)**2)**0.5
+        if disp > 25.0:
+            track["motion_verified"] = True
+            track["is_stationary"] = False
+        elif track["frames_active"] >= 15 and track.get("best_emp_id") is None:
+            track["is_stationary"] = True
+            
+        if det.get("face_obj") is not None:
+            track["has_real_face"] = True
         
         # If the track has been lost for more than 0.4s (approx 6 frames at 15fps),
         # reset recognition attempts to verify the identity of the re-acquired target.
@@ -1306,11 +1602,11 @@ class CCTVStreamProcessor(threading.Thread):
             w_box = x2 - x1
             h_box = y2 - y1
             
-            # Run recognition periodically (every 10 frames) to detect target swaps/hijacking
-            is_check_frame = (track["frames_active"] % 10 == 0)
-            should_recognize = (votes_count < 5 and track["rec_attempts"] < 8) or is_check_frame
+            # Run recognition only while target is still unidentified (up to 5 attempts on valid face size)
+            is_unidentified = (votes_count < 3 and track.get("best_emp_id") is None)
+            should_recognize = (is_unidentified and track.get("rec_attempts", 0) < 5 and w_box >= 18 and h_box >= 18)
             
-            if should_recognize and w_box >= 15 and h_box >= 15:
+            if should_recognize:
                 track["rec_attempts"] += 1
                 logger.info(f"[{self.name}] [Update Track] Track {tid} (frame {track['frames_active']}): Running recognition. bbox size: {w_box}x{h_box}")
                 face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
@@ -1411,8 +1707,10 @@ class CCTVStreamProcessor(threading.Thread):
                 if track.get("best_recognized_frame") is None or best_score_resolved > curr_max:
                     track["best_recognized_frame"] = frame.copy()
                     track["best_recognized_bbox"] = det["bbox"]
+                    track["best_recognized_body_bbox"] = det.get("body_bbox")
                     track["best_frame"] = frame.copy()
                     track["best_bbox"] = det["bbox"]
+                    track["best_body_bbox"] = det.get("body_bbox")
                     track["best_confidence_max"] = best_score_resolved
                     track["best_recognized_time"] = now
                     track["best_frame_time"] = now
@@ -1506,30 +1804,38 @@ class CCTVStreamProcessor(threading.Thread):
                         crossing_point = (int(curr_leg_x if leg_exit else curr_x), door_y)
                         logger.info(f"[{self.name}] [Motion Track] Exit confirmed by {'LEG' if leg_exit else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, door={door_y})")
 
-            # ── 2. GATE 1 EXIT (Exterior Eye-Level Camera looking at Glass Door & Rubber Mat) ──
+            # ── 2. GATE 1 EXIT (Exterior Camera looking at Porch & Step Boundary) ──
             elif is_gate1_exit:
-                threshold_y = int(h * 0.55)
-                threshold_head = int(h * 0.38)
-                # Doorway portal: X in [0.10*W, 0.52*W]
-                in_corridor = (0.10 * w <= curr_leg_x <= 0.52 * w) or (0.10 * w <= curr_x <= 0.52 * w)
-                if in_corridor and track["frames_active"] >= 2:
-                    # Exit: emerges from inside glass door (top) onto outside rubber mat (bottom)
-                    head_exit = (y_start <= threshold_head + 20 and curr_y >= threshold_head + 25 and (curr_y - y_start >= 25))
-                    leg_exit  = (leg_y_start <= threshold_y + 15 and curr_leg_y >= threshold_y + 25 and (curr_leg_y - leg_y_start >= 25))
-                    # Entry: steps from outside rubber mat (bottom) into glass door (top)
-                    head_entry = (y_start >= threshold_head + 25 and curr_y <= threshold_head - 15 and (y_start - curr_y >= 25))
-                    leg_entry  = (leg_y_start >= threshold_y + 25 and curr_leg_y <= threshold_y - 15 and (leg_y_start - curr_leg_y >= 25))
+                p1x, p1y = 0.176 * w, 0.953 * h
+                p2x, p2y = 0.704 * w, 0.869 * h
+                dx_line = p2x - p1x
+                dy_line = p2y - p1y
+                line_len = max((dx_line**2 + dy_line**2)**0.5, 1.0)
 
-                    if head_exit or leg_exit:
+                # Signed distance: d < 0 is on porch (standing/calling); d > 0 is outside (stepped down)
+                def _dist_g1_exit(pt_x, pt_y):
+                    return (dx_line * (pt_y - p1y) - dy_line * (pt_x - p1x)) / line_len
+
+                in_corridor = (0.10 * w <= curr_leg_x <= 0.75 * w) or (0.10 * w <= curr_x <= 0.75 * w)
+                if in_corridor and track["frames_active"] >= 2:
+                    d_leg_start = _dist_g1_exit(leg_x_start, leg_y_start)
+                    d_leg_curr  = _dist_g1_exit(curr_leg_x, curr_leg_y)
+
+                    # Exit (top-to-bottom): leaves porch (d < 0) and steps down past red line (d > 0)
+                    leg_exit  = (d_leg_start <= -15 and d_leg_curr >= +10 and (d_leg_curr - d_leg_start >= 25))
+                    # Entry (bottom-to-top): steps up from ground (d > 0) onto porch (d < 0)
+                    leg_entry = (d_leg_start >= +15 and d_leg_curr <= -10 and (d_leg_start - d_leg_curr >= 25))
+
+                    if leg_exit:
                         crossed = True
                         crossing_dir = "exit"
-                        crossing_point = (int(curr_leg_x if leg_exit else curr_x), threshold_y)
-                        logger.info(f"[{self.name}] [Motion Track] Exit confirmed by {'LEG' if leg_exit else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
-                    elif head_entry or leg_entry:
+                        crossing_point = (int(curr_leg_x), int(curr_leg_y))
+                        logger.info(f"[{self.name}] [Motion Track] Exit confirmed by stepping across red step line (d_start={d_leg_start:.1f} -> d_curr={d_leg_curr:.1f})")
+                    elif leg_entry:
                         crossed = True
                         crossing_dir = "entry"
-                        crossing_point = (int(curr_leg_x if leg_entry else curr_x), threshold_y)
-                        logger.info(f"[{self.name}] [Motion Track] Entry confirmed by {'LEG' if leg_entry else 'HEAD'} (head={curr_y:.0f}, leg={curr_leg_y:.0f}, line={threshold_y})")
+                        crossing_point = (int(curr_leg_x), int(curr_leg_y))
+                        logger.info(f"[{self.name}] [Motion Track] Entry confirmed by stepping up onto porch (d_start={d_leg_start:.1f} -> d_curr={d_leg_curr:.1f})")
 
             # ── 3. GATE 2 ENTRY (Interior Eye-Level Camera looking out to Motorbike Parking) ──
             elif is_gate2_entry:
@@ -1801,48 +2107,63 @@ class CCTVStreamProcessor(threading.Thread):
             except Exception as crop_err:
                 logger.error(f"[{self.name}] Error cropping face: {crop_err}")
 
-        # Render visual bounding boxes, vector lines, and trajectory history on the frame for auditing
+        # Render modern, precise visual audit frame synchronized to the exact recognition moment
         audit_frame = target_frame.copy() if target_frame is not None else np.zeros((720, 1280, 3), dtype=np.uint8)
         h, w = audit_frame.shape[:2]
-        
-        cv2.putText(audit_frame, f"{self.name} - {resolved_event.upper()}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
-        # Draw all active face tracks in the frame so capture photo displays ALL detected faces in group scenes
-        for other_tid, other_t in self.tracks.items():
-            if other_tid == tid:
-                continue
-            o_bbox = other_t.get("best_bbox", other_t["bboxes"][-1] if other_t.get("bboxes") else None)
-            if o_bbox is not None:
-                ox1, oy1, ox2, oy2 = map(int, o_bbox)
-                o_emp = other_t.get("best_emp_id")
-                o_conf = other_t.get("best_confidence", 0.0)
-                if o_emp and o_conf >= self.threshold:
-                    cv2.rectangle(audit_frame, (ox1, oy1), (ox2, oy2), (0, 255, 0), 2)
-                    cv2.putText(audit_frame, f"{o_emp} ({o_conf*100:.1f}%)", (ox1, oy1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+        target_face_bbox = track.get("best_recognized_bbox")
+        if target_face_bbox is None:
+            target_face_bbox = track.get("best_bbox", bbox)
+
+        target_body_bbox = track.get("best_recognized_body_bbox")
+        if target_body_bbox is None:
+            target_body_bbox = track.get("best_body_bbox")
+        if target_body_bbox is None and track.get("body_bboxes"):
+            target_body_bbox = track["body_bboxes"][-1]
+
+        # 1. Sleek YOLO11 Full-Body Box (Electric Cyan HUD brackets)
+        if target_body_bbox is not None:
+            bx1, by1, bx2, by2 = map(int, target_body_bbox)
+            bx1, by1 = max(0, bx1), max(0, by1)
+            bx2, by2 = min(w, bx2), min(h, by2)
+            if (bx2 - bx1) > 20 and (by2 - by1) > 30:
+                body_color = (255, 210, 0)  # Cyan
+                d_len = min(25, (bx2 - bx1) // 4, (by2 - by1) // 4)
+                cv2.line(audit_frame, (bx1, by1), (bx1 + d_len, by1), body_color, 2)
+                cv2.line(audit_frame, (bx1, by1), (bx1, by1 + d_len), body_color, 2)
+                cv2.line(audit_frame, (bx2, by1), (bx2 - d_len, by1), body_color, 2)
+                cv2.line(audit_frame, (bx2, by1), (bx2, by1 + d_len), body_color, 2)
+                cv2.line(audit_frame, (bx1, by2), (bx1 + d_len, by2), body_color, 2)
+                cv2.line(audit_frame, (bx1, by2), (bx1, by2 - d_len), body_color, 2)
+                cv2.line(audit_frame, (bx2, by2), (bx2 - d_len, by2), body_color, 2)
+                cv2.line(audit_frame, (bx2, by2), (bx2, by2 - d_len), body_color, 2)
+
+        # 2. Sleek Face Recognition Box & Identity Tag (Vivid Emerald Green)
+        if target_face_bbox is not None:
+            fx1, fy1, fx2, fy2 = map(int, target_face_bbox)
+            fx1, fy1 = max(0, fx1), max(0, fy1)
+            fx2, fy2 = min(w, fx2), min(h, fy2)
+            if (fx2 - fx1) > 12 and (fy2 - fy1) > 12:
+                if is_unknown:
+                    tag_color = (0, 0, 255)
+                    label_text = f" Unknown Visitor "
                 else:
-                    cv2.rectangle(audit_frame, (ox1, oy1), (ox2, oy2), (0, 0, 255), 1)
-                    cv2.putText(audit_frame, "Detected Face", (ox1, oy1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+                    tag_color = (0, 255, 80)
+                    label_text = f" {emp_id.replace('_', ' ').title()} ({confidence*100:.1f}%) "
 
-        # Highlight primary track that triggered attendance
-        x1, y1, x2, y2 = map(int, bbox)
-        if is_unknown:
-            cv2.rectangle(audit_frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
-            cv2.putText(audit_frame, "Unknown Visitor", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
-        else:
-            cv2.rectangle(audit_frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
-            cv2.putText(audit_frame, f"{emp_id} ({confidence*100:.1f}%)", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                cv2.rectangle(audit_frame, (fx1, fy1), (fx2, fy2), tag_color, 2)
+                (txt_w, txt_h), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+                lbl_y1 = max(0, fy1 - txt_h - 8)
+                lbl_y2 = fy1
+                lbl_x1 = fx1
+                lbl_x2 = min(w, fx1 + txt_w)
+                cv2.rectangle(audit_frame, (lbl_x1, lbl_y1), (lbl_x2, lbl_y2), tag_color, -1)
+                cv2.putText(audit_frame, label_text, (lbl_x1, lbl_y2 - 3), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 1, cv2.LINE_AA)
 
-        draw_gate_boundary_overlay(audit_frame, self.name, self.event_type)
-
-        for i in range(1, len(track["centroids"])):
-            c_prev = tuple(map(int, track["centroids"][i-1]))
-            c_curr = tuple(map(int, track["centroids"][i]))
-            cv2.line(audit_frame, c_prev, c_curr, (255, 255, 0), 2)
-            cv2.circle(audit_frame, c_curr, 4, (0, 255, 255), -1)
-
-        crossing_pt = track.get("crossing_point")
-        if crossing_pt is not None:
-            cv2.circle(audit_frame, tuple(map(int, crossing_pt)), 8, (0, 255, 255), -1)
+        # 3. Clean Modern Header (No ugly boundary lines cluttering the capture)
+        header_text = f" {self.name.upper()} | {resolved_event.upper()} VERIFIED "
+        cv2.putText(audit_frame, header_text, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA)
 
         # Extract video clip time-aligned to the EXACT moment the photo was captured and crossing occurred
         t_photo = track.get("best_recognized_time") or track.get("best_frame_time") or track.get("crossing_time") or time.time()

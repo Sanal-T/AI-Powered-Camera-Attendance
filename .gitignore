@@ -20,12 +20,17 @@ ios/
 .env
 Attendance_Payroll.xlsx.tmp
 data.json.tmp
+data.json.bak*
+*.bak*
+*.compact_test
 public/uploads/
 uploads/
 scratch/
 *.pt
+*.onnx
 t_*.mp4
 test.mp4
+test_live_overlay.jpg
 
 # Python cache files
 __pycache__/

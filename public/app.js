@@ -2389,6 +2389,14 @@ async function checkFaceRecognitionService() {
 
 
 async function trainFaceRecognitionModel() {
+  const trainBtn = document.querySelector('button[onclick*="trainFaceRecognitionModel"]') || document.getElementById('train-model-btn');
+  const origText = trainBtn ? trainBtn.innerHTML : '';
+  if (trainBtn) {
+    trainBtn.disabled = true;
+    trainBtn.innerHTML = '<i data-lucide="loader" class="animate-spin" style="width:16px;height:16px;display:inline-block;vertical-align:middle;"></i> Training Model...';
+    if (window.lucide) lucide.createIcons();
+  }
+
   try {
     const resp = await fetch('/api/face/train', {
       method: 'POST',
@@ -2396,14 +2404,13 @@ async function trainFaceRecognitionModel() {
       body: JSON.stringify({})
     });
     
+    const result = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
+      throw new Error(result.error || `HTTP ${resp.status}`);
     }
     
-    const result = await resp.json();
-    
     if (result.success) {
-      alert(`✓ Training complete!\n\nEmployees trained: ${result.employees.length}\n\n${result.message}`);
+      alert(`✓ Training complete!\n\nEmployees trained: ${result.employees ? result.employees.length : 'All'}\n\n${result.message || ''}`);
       console.log("Training result:", result);
     } else {
       alert('Training failed: ' + (result.error || 'Unknown error'));
@@ -2411,6 +2418,12 @@ async function trainFaceRecognitionModel() {
   } catch (err) {
     console.error('Training error:', err);
     alert('Training error: ' + err.message);
+  } finally {
+    if (trainBtn) {
+      trainBtn.disabled = false;
+      trainBtn.innerHTML = origText;
+      if (window.lucide) lucide.createIcons();
+    }
   }
 }
 

@@ -29,6 +29,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Ensure Python process runs at BELOW_NORMAL priority so typing, keyboard, and Windows UI stay 100% fluid
+try:
+    import psutil
+    _cur_p = psutil.Process()
+    _cur_p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    logger.info("[Optimizer] Set process priority to BELOW_NORMAL (typing and UI protected).")
+except Exception as _e:
+    pass
+
 # Initialize model
 model = None
 EMBEDDINGS_FILE = os.path.join(os.path.dirname(__file__), 'data', 'employee_embeddings.json')
@@ -149,15 +158,34 @@ def train_embeddings():
         if not model:
             return jsonify({'error': 'Model not initialized'}), 500
         
-        # Get images directory from request
-        images_dir = request.form.get('images_dir')
-        force_val = request.form.get('force', 'false').lower()
+        # Get images directory from request (support form data, json, or default folder)
+        req_json = request.get_json(silent=True) or {}
+        images_dir = request.form.get('images_dir') or req_json.get('images_dir')
+        force_val = str(request.form.get('force') or req_json.get('force') or 'false').lower()
         force_retrain = force_val in ('true', '1', 'yes')
-        employee_id = request.form.get('employee_id')
+        employee_id = request.form.get('employee_id') or req_json.get('employee_id')
         
         if not images_dir:
-            return jsonify({'error': 'images_dir parameter required'}), 400
-        
+            default_d = r"D:\Whatsapp Attendance Tracking\uploads\face_training"
+            default_rel = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'uploads', 'face_training')
+            if os.path.exists(default_d):
+                images_dir = default_d
+            elif os.path.exists(default_rel):
+                images_dir = default_rel
+            else:
+                return jsonify({'error': 'images_dir parameter required and default directory not found'}), 400
+
+        # Auto-resolve Windows drive substitution (D: vs E:)
+        if not os.path.exists(images_dir):
+            if images_dir.lower().startswith('e:'):
+                alt = 'd:' + images_dir[2:]
+                if os.path.exists(alt):
+                    images_dir = alt
+            elif images_dir.lower().startswith('d:'):
+                alt = 'e:' + images_dir[2:]
+                if os.path.exists(alt):
+                    images_dir = alt
+
         if not os.path.exists(images_dir):
             return jsonify({'error': f'Directory not found: {images_dir}'}), 404
         
@@ -422,6 +450,10 @@ def cctv_status():
 def cctv_stream(camera_id):
     try:
         import cctv_processor
+        show_lines = request.args.get('show_lines', '0') == '1'
+        show_tracking = request.args.get('show_tracking', '1') == '1'
+        quality = max(50, min(95, int(request.args.get('quality', 85))))
+        max_w = int(request.args.get('max_width', 1280))
         
         def generate_frames():
             while True:
@@ -431,23 +463,26 @@ def cctv_stream(camera_id):
                         proc = cctv_processor.active_cameras[camera_id]
                         if proc.running and proc.latest_frame is not None:
                             frame = proc.latest_frame.copy()
-                            cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
+                            if show_tracking:
+                                cctv_processor.draw_live_tracking_overlay(frame, proc)
+                            if show_lines:
+                                cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
                 
                 if frame is not None:
                     sh, sw = frame.shape[:2]
-                    if sw > 640:
-                        stream_frame = cv2.resize(frame, (640, int(sh * 640 / sw)), interpolation=cv2.INTER_LINEAR)
+                    if sw > max_w:
+                        stream_frame = cv2.resize(frame, (max_w, int(sh * max_w / sw)), interpolation=cv2.INTER_LINEAR)
                     else:
                         stream_frame = frame
-                    ret, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                    ret, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
                     if ret:
                         yield (b'--frame\r\n'
                                b'Content-Type: image/jpeg\r\n\r\n' + jpeg.tobytes() + b'\r\n')
                 else:
-                    placeholder = np.zeros((240, 320, 3), dtype=np.uint8)
-                    cv2.putText(placeholder, "No camera feed", (50, 120), 
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (128, 128, 128), 2)
-                    ret, jpeg = cv2.imencode('.jpg', placeholder, [cv2.IMWRITE_JPEG_QUALITY, 60])
+                    placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
+                    cv2.putText(placeholder, "Connecting to camera...", (150, 180), 
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (128, 128, 128), 2)
+                    ret, jpeg = cv2.imencode('.jpg', placeholder, [cv2.IMWRITE_JPEG_QUALITY, 70])
                     if ret:
                         yield (b'--frame\r\n'
                                b'Content-Type: image/jpeg\r\n\r\n' + jpeg.tobytes() + b'\r\n')
@@ -464,27 +499,34 @@ def cctv_stream(camera_id):
 def cctv_snapshot(camera_id):
     try:
         import cctv_processor
+        show_lines = request.args.get('show_lines', '0') == '1'
+        show_tracking = request.args.get('show_tracking', '1') == '1'
+        quality = max(50, min(95, int(request.args.get('quality', 85))))
+        max_w = int(request.args.get('max_width', 1280))
         frame = None
         with cctv_processor.active_cameras_lock:
             if camera_id in cctv_processor.active_cameras:
                 proc = cctv_processor.active_cameras[camera_id]
                 if proc.running and proc.latest_frame is not None:
                     frame = proc.latest_frame.copy()
-                    cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
+                    if show_tracking:
+                        cctv_processor.draw_live_tracking_overlay(frame, proc)
+                    if show_lines:
+                        cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
         
         if frame is not None:
             sh, sw = frame.shape[:2]
-            if sw > 480:
-                snap_frame = cv2.resize(frame, (480, int(sh * 480 / sw)), interpolation=cv2.INTER_LINEAR)
+            if sw > max_w:
+                snap_frame = cv2.resize(frame, (max_w, int(sh * max_w / sw)), interpolation=cv2.INTER_LINEAR)
             else:
                 snap_frame = frame
-            ret, jpeg = cv2.imencode('.jpg', snap_frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
+            ret, jpeg = cv2.imencode('.jpg', snap_frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
             if ret:
                 return Response(jpeg.tobytes(), mimetype='image/jpeg')
         
-        placeholder = np.zeros((240, 320, 3), dtype=np.uint8)
-        cv2.putText(placeholder, "No camera feed", (50, 120), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (128, 128, 128), 2)
+        placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
+        cv2.putText(placeholder, "Connecting to camera...", (150, 180), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (128, 128, 128), 2)
         ret, jpeg = cv2.imencode('.jpg', placeholder)
         if ret:
             return Response(jpeg.tobytes(), mimetype='image/jpeg')
@@ -493,6 +535,51 @@ def cctv_snapshot(camera_id):
         logger.error(f"Error snapshotting CCTV camera {camera_id}: {e}")
         return jsonify({'error': str(e)}), 500
 
+
+
+@app.route('/api/cctv/debug_tracks', methods=['GET'])
+def cctv_debug_tracks():
+    """Diagnostic endpoint to inspect active tracks and live detections across all cameras."""
+    try:
+        import cctv_processor
+        data = {}
+        now = time.time()
+        with cctv_processor.active_cameras_lock:
+            for cam_id, proc in cctv_processor.active_cameras.items():
+                tracks, raw_dets, raw_t = proc.get_active_tracks() if hasattr(proc, "get_active_tracks") else ([], [], 0.0)
+                data[cam_id] = {
+                    "name": proc.name,
+                    "running": proc.running,
+                    "active_tracks_count": len(tracks),
+                    "active_tracks": [
+                        {
+                            "tid": t.get("tid"),
+                            "emp_id": t.get("emp_id"),
+                            "confidence": round(t.get("confidence", 0.0), 3),
+                            "age": round(t.get("age", 0.0), 2),
+                            "has_body": bool(t.get("body_bboxes")),
+                            "has_face": bool(t.get("bboxes")),
+                            "centroids_count": len(t.get("centroids", [])),
+                        }
+                        for t in tracks
+                    ],
+                    "raw_detections_count": len(raw_dets),
+                    "raw_detections_age": round(now - raw_t, 2) if raw_t > 0 else None
+                }
+        return jsonify({"success": True, "timestamp": now, "cameras": data})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/admin/restart', methods=['POST', 'GET'])
+def admin_restart():
+    """Cleanly exit this process so run_face_api.bat supervisor restarts it immediately."""
+    logger.info("[Supervisor] Admin requested restart. Exiting process cleanly...")
+    def _do_exit():
+        time.sleep(0.5)
+        os._exit(0)
+    threading.Thread(target=_do_exit, daemon=True).start()
+    return jsonify({"success": True, "message": "Server restarting in 0.5s..."})
 
 
 @app.errorhandler(404)
