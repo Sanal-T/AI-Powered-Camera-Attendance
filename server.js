@@ -15,6 +15,7 @@ try {
   console.warn("[Process Cleanup] Warning: Could not execute Chrome cleanup on boot:", err.message);
 }
 
+const { randomUUID } = require('node:crypto');
 const express = require('express');
 const http = require('http');
 const socketIo = require('socket.io');
@@ -883,7 +884,7 @@ app.post('/api/employee/checkin', requireEmployeeAuth, (req, res) => {
     
     const now = new Date();
     const timestamp = now.toISOString();
-    const eventDate = timestamp.split('T')[0];
+    const eventDate = getLocalDateString(now);
     
     // Check if already checked in / out today
     const existingAttendance = (db.attendance || []).find(
@@ -2677,48 +2678,29 @@ app.post('/api/face/recognize', async (req, res) => {
     }
 
     // 2. Process results
-    let isConfident = false;
-    let matchedEmployee = null;
-    let matchConfidence = 0;
-    let matchReason = "No matching face recognized";
-
-    if (data.success && data.matched && data.matches && data.matches.length > 0) {
-      // Find highest confidence match
-      const bestMatch = data.matches[0];
-      matchConfidence = bestMatch.confidence;
-      
-      // Look up employee
-      matchedEmployee = resolveEmployeeFromFaceId(bestMatch.employee_id, db.employees);
-
-      if (matchedEmployee) {
-        if (claimedEmployee) {
-          // If claimed employee matches matched employee and confidence >= configured threshold
-          if (claimedEmployee.id === matchedEmployee.id) {
-            if (matchConfidence >= FACE_RECOGNITION_MIN_CONFIDENCE) {
-              isConfident = true;
-            } else {
-              matchReason = `Low match confidence (${(matchConfidence * 100).toFixed(0)}%)`;
-            }
-          } else {
-            matchReason = `Claimed name mismatch (Matched: ${matchedEmployee.name} with ${(matchConfidence * 100).toFixed(0)}% confidence)`;
-          }
-        } else {
-          // Auto-identify mode
-          if (matchConfidence >= FACE_RECOGNITION_MIN_CONFIDENCE) {
-            isConfident = true;
-          } else {
-            matchReason = `Low match confidence (${(matchConfidence * 100).toFixed(0)}%)`;
-          }
+    if (employeeId && !claimedEmployee) {
+      return res.status(404).json({ success: false, message: 'Employee not found' });
+    }
+    const candidates = new Map();
+    if (data.success && data.matched && Array.isArray(data.matches)) {
+      for (const match of data.matches) {
+        const employee = resolveEmployeeFromFaceId(match.employee_id, db.employees);
+        if (!employee || !Number.isFinite(match.confidence)) continue;
+        if (!candidates.has(employee.id) || candidates.get(employee.id).confidence < match.confidence) {
+          candidates.set(employee.id, { employee, confidence: match.confidence });
         }
       }
     }
+    const ranked = [...candidates.values()].sort((a, b) => b.confidence - a.confidence);
+    const eligible = employeeId ? ranked.filter(item => item.employee.id === employeeId) : ranked;
+    const matchedEmployee = ranked[0]?.employee;
+    const matchReason = eligible.length ? 'Low match confidence' :
+      (matchedEmployee ? 'Claimed name mismatch' : 'No matching face recognized');
 
-    // 3. Handle Confident Auto-Marking
-    if (isConfident && matchedEmployee) {
-      const employee = matchedEmployee;
+    function recordMatch(employee, matchConfidence) {
       const now = req.body.timestamp ? new Date(req.body.timestamp) : new Date();
       const timestamp = now.toISOString();
-      const eventDate = timestamp.split('T')[0];
+      const eventDate = getLocalDateString(now);
       
       const existingAttendance = (db.attendance || []).find(
         a => a.employeeId === employee.id && a.date === eventDate
@@ -2771,11 +2753,12 @@ app.post('/api/face/recognize', async (req, res) => {
 
       if (existingAttendance && existingAttendance.checkIn && existingAttendance.status !== 'absent' && !isLateCheckInPendingScan) {
         if (existingAttendance.status === 'completed' || existingAttendance.status === 'leave') {
-          return res.status(400).json({
+          return {
+            employee_id: employee.id,
             success: false,
             status: "rejected",
             message: "Attendance already completed or marked leave for today"
-          });
+          };
         }
         
         let lastEventTime = new Date(existingAttendance.checkIn);
@@ -2787,11 +2770,12 @@ app.post('/api/face/recognize', async (req, res) => {
         
         const diffSeconds = (now - lastEventTime) / 1000;
         if (diffSeconds < 30) {
-          return res.status(400).json({
+          return {
+            employee_id: employee.id,
             success: false,
             status: "rejected",
             message: "Duplicate scan detected. Please wait 30 seconds."
-          });
+          };
         }
         
         attendanceEntry.id = existingAttendance.id;
@@ -2887,7 +2871,7 @@ app.post('/api/face/recognize', async (req, res) => {
       io.emit('attendance_updated', savedAttendance);
       io.emit('camera_event_recorded', savedEvent);
       
-      return res.json({
+      return {
         success: true,
         status: "accepted",
         employee_id: employee.id,
@@ -2897,7 +2881,16 @@ app.post('/api/face/recognize', async (req, res) => {
         confidence: matchConfidence,
         attendance: savedAttendance,
         eventType: eventType
-      });
+      };
+    }
+
+    const results = eligible
+      .filter(item => item.confidence >= FACE_RECOGNITION_MIN_CONFIDENCE)
+      .map(item => recordMatch(item.employee, item.confidence));
+    if (results.length) {
+      const firstAccepted = results.find(result => result.success);
+      const primary = firstAccepted || results[0];
+      return res.status(firstAccepted ? 200 : 400).json({ ...primary, matches: results });
     }
 
     // Check if exception logging is requested (e.g. from employee selfie check-in portal)
@@ -2914,7 +2907,7 @@ app.post('/api/face/recognize', async (req, res) => {
     const exceptionId = `pending_selfie_${Date.now()}`;
     const now = new Date();
     const timestamp = now.toISOString();
-    const eventDate = timestamp.split('T')[0];
+    const eventDate = getLocalDateString(now);
     
     // Choose which employee profile to log against in the dropdown
     const targetEmployee = claimedEmployee || matchedEmployee;
@@ -3173,22 +3166,22 @@ app.post('/api/unknown-detections/assign', async (req, res) => {
     if (registerAttendance) {
       let resolvedEventType = eventType || 'auto';
       if (resolvedEventType === 'auto') {
-        const camName = detection.cameraName || '';
-        if (camName.toLowerCase().includes('entrance') || camName.toLowerCase().includes('entry')) {
-          resolvedEventType = 'entry';
-        } else {
-          resolvedEventType = 'exit';
-        }
+        const cameraName = (detection.cameraName || '').toLowerCase();
+        resolvedEventType = detection.eventType ||
+          (/entry|entrance/.test(cameraName) ? 'entry' : cameraName.includes('exit') ? 'exit' : undefined);
+      }
+      if (resolvedEventType !== 'entry' && resolvedEventType !== 'exit') {
+        return res.status(400).json({ error: 'Select entry or exit for this detection.' });
       }
 
-      const timestamp = detection.timestamp || new Date().toISOString();
-      const eventDate = timestamp.split('T')[0];
+      const now = detection.timestamp ? new Date(detection.timestamp) : new Date();
+      const timestamp = now.toISOString();
+      const eventDate = getLocalDateString(now);
       
       const existingAttendance = (db.attendance || []).find(
         a => a.employeeId === employee.id && a.date === eventDate
       );
       
-      const now = new Date(timestamp);
       const isScanLateTime = (() => {
         const { shiftStart } = database.getEmployeeShiftForDate(employee, eventDate);
         if (!shiftStart) return false;
@@ -3324,7 +3317,7 @@ app.post('/api/unknown-detections/assign', async (req, res) => {
       }
       
       const cameraEvent = {
-        id: `cctv_log_${Date.now()}`,
+        id: `cctv_log_${randomUUID()}`,
         employeeId: employee.id,
         employeeName: employee.name,
         eventType: resolvedEventType,
@@ -3583,6 +3576,17 @@ app.post('/api/face/cctv-event', async (req, res) => {
     
     const db = database.read();
     
+    const deliveryId = req.body.deliveryId;
+    if (deliveryId && !/^[0-9a-f]{32}$/.test(deliveryId)) {
+      return res.status(400).json({ error: 'Invalid delivery ID' });
+    }
+    const eventId = deliveryId ? `cctv_log_${deliveryId}` : undefined;
+    if (eventId) {
+      const events = employee_id === 'unknown' ? db.unknownDetections : db.cameraEvents;
+      if (events?.some(event => event.id === eventId)) {
+        return res.json({ success: true, status: 'already_received' });
+      }
+    }
     if (employee_id === 'unknown') {
       // Persist raw face crop so admin assignment can retrain embeddings.
       let rawFaceUrl = "";
@@ -3606,9 +3610,11 @@ app.post('/api/face/cctv-event', async (req, res) => {
       }
 
       const unknownEvent = {
+        id: eventId,
+        eventType: event_type === 'entry' || event_type === 'exit' ? event_type : undefined,
         cameraName: camera_name || 'CCTV Camera',
         siteName: site_name || 'Office',
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(req.body.timestamp || Date.now()).toISOString(),
         confidence: confidence || 0.0,
         imageBase64: image_base64,
         rawFaceUrl,
@@ -3630,7 +3636,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
     
     const now = req.body.timestamp ? new Date(req.body.timestamp) : new Date();
     const timestamp = now.toISOString();
-    const eventDate = timestamp.split('T')[0];
+    const eventDate = getLocalDateString(now);
     
     // Determine action check-in or check-out
     const existingAttendance = (db.attendance || []).find(
@@ -3640,22 +3646,27 @@ app.post('/api/face/cctv-event', async (req, res) => {
     const localHour = now.getHours();
     
     let resolvedEventType = event_type;
-    if (resolvedEventType === 'auto') {
-      if (camera_name && (camera_name.toLowerCase().includes('entrance') || camera_name.toLowerCase().includes('entry'))) {
-        resolvedEventType = 'entry';
-      } else {
-        resolvedEventType = 'exit';
-      }
+    const camNameLower = String(camera_name || '').toLowerCase();
+    const cameraRole = camNameLower.includes('exit')
+      ? 'exit'
+      : ((camNameLower.includes('entry') || camNameLower.includes('entrance')) ? 'entry' : null);
+    if (resolvedEventType !== 'entry' && resolvedEventType !== 'exit') {
+      return res.status(400).json({ success: false, status: 'missing_crossing_direction' });
+    }
+    if (cameraRole && resolvedEventType !== cameraRole) {
+      console.warn(`[CCTV Event] Blocked mismatched event "${resolvedEventType}" on ${cameraRole}-only camera "${camera_name}".`);
+      return res.json({ success: false, status: 'blocked_wrong_camera_direction' });
     }
 
-    // Deduplication check: prevent duplicate logs for the same employee, event type within 3 seconds
+    // Deduplication check: prevent duplicate logs for the same employee, event type within 45 seconds
+    // (e.g. when paired Entry/Exit cameras at the same gate both observe the same crossing)
     const existingEvent = (db.cameraEvents || []).find(e => {
       if (e.employeeId !== employee.id || e.eventType !== resolvedEventType) return false;
       const diffMs = Math.abs(now.getTime() - new Date(e.timestamp).getTime());
-      return diffMs < 3000; // 3 seconds window
+      return diffMs < 45000; // 45 seconds window
     });
     if (existingEvent) {
-      console.log(`[CCTV Event] Ignoring duplicate event for ${employee.name} (${resolvedEventType}) within 3 seconds.`);
+      console.log(`[CCTV Event] Ignoring duplicate event for ${employee.name} (${resolvedEventType}) within 45 seconds.`);
       return res.json({ success: true, status: 'ignored_duplicate', cameraEvent: existingEvent });
     }
 
@@ -3699,8 +3710,54 @@ app.post('/api/face/cctv-event', async (req, res) => {
       }
     }
 
+    // Sort existing punches chronologically before checking current checked-in state
+    punches.sort((a, b) => new Date(a.time) - new Date(b.time));
+
     // Determine the punch type of the new CCTV event
     const newPunchType = resolvedEventType === 'entry' ? 'in' : 'out';
+
+    // Do not mark check-in again if the employee is already checked in; allow check-in if already checked out
+    const lastExistingPunch = punches.length > 0 ? punches[punches.length - 1] : null;
+    const existingCheckOutMs = existingAttendance && existingAttendance.checkOut ? new Date(existingAttendance.checkOut).getTime() : 0;
+    const lastPunchIsClosedByCheckOut = Boolean(
+      lastExistingPunch && existingCheckOutMs > 0 && existingCheckOutMs >= new Date(lastExistingPunch.time).getTime()
+    );
+    const isCurrentlyCheckedIn = Boolean(
+      existingAttendance &&
+      existingAttendance.status !== 'absent' &&
+      existingAttendance.status !== 'leave' &&
+      existingAttendance.status !== 'out-for-lunch' &&
+      !lastPunchIsClosedByCheckOut &&
+      (
+        (lastExistingPunch && lastExistingPunch.type === 'in') ||
+        (!lastExistingPunch && existingAttendance.checkIn && !existingAttendance.checkOut && !isLateCheckInPendingScan)
+      )
+    );
+    const isCurrentlyCheckedOut = Boolean(
+      existingAttendance &&
+      existingAttendance.status !== 'absent' &&
+      existingAttendance.status !== 'leave' &&
+      (
+        (lastExistingPunch && (lastExistingPunch.type === 'out' || lastPunchIsClosedByCheckOut)) ||
+        (!lastExistingPunch && existingAttendance.checkOut)
+      )
+    );
+    if (newPunchType === 'in' && isCurrentlyCheckedIn) {
+      console.log(`[CCTV Event] Ignoring duplicate check-in for ${employee.name} — already checked in (awaiting check-out).`);
+      return res.json({
+        success: false,
+        status: 'already_checked_in',
+        message: `${employee.name} is already checked in.`
+      });
+    }
+    if (newPunchType === 'out' && isCurrentlyCheckedOut) {
+      console.log(`[CCTV Event] Ignoring duplicate check-out for ${employee.name} — already checked out (awaiting check-in).`);
+      return res.json({
+        success: false,
+        status: 'already_checked_out',
+        message: `${employee.name} is already checked out.`
+      });
+    }
     
     // Add the new punch
     punches.push({
@@ -3712,26 +3769,23 @@ app.post('/api/face/cctv-event', async (req, res) => {
       videoUrl: video_url || ''
     });
 
-    // De-duplicate punches (tolerant) to preserve multiple exit/entry punches.
-    // If CCTV fires the same event repeatedly within a few seconds, keep only one.
+    // Sort punches chronologically before deduplication
+    punches.sort((a, b) => new Date(a.time) - new Date(b.time));
+
+    // De-duplicate punches: prevent consecutive identical punch types within 45 seconds
     const uniquePunches = [];
-    const seen = new Set();
-    const DEDUPE_WINDOW_MS = 8 * 1000; // 8 seconds tolerance
+    const lastPunchTimeByType = {};
+    const DEDUPE_WINDOW_MS = 45 * 1000; // 45 seconds tolerance
 
-
-    punches.forEach(p => {
+    for (const p of punches) {
       const t = new Date(p.time).getTime();
-      const bucket = Math.floor(t / DEDUPE_WINDOW_MS) * DEDUPE_WINDOW_MS;
-      const key = `${bucket}_${p.type}`;
-
-      if (!seen.has(key)) {
-        seen.add(key);
-        uniquePunches.push(p);
+      const prevT = lastPunchTimeByType[p.type];
+      if (prevT !== undefined && (t - prevT) < DEDUPE_WINDOW_MS) {
+        continue;
       }
-    });
-
-    // Sort punches chronologically
-    uniquePunches.sort((a, b) => new Date(a.time) - new Date(b.time));
+      lastPunchTimeByType[p.type] = t;
+      uniquePunches.push(p);
+    }
     
     // Calculate checkIn, checkOut, lunchIn, lunchOut based on punches
     let finalCheckIn = null;
@@ -3810,7 +3864,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
     
     // 1. Record camera event log
     const cameraEvent = {
-      id: req.body.id || `cctv_log_${Date.now()}`,
+      id: eventId || req.body.id || `cctv_log_${randomUUID()}`,
       employeeId: employee.id,
       employeeName: employee.name,
       eventType: resolvedEventType,
@@ -6796,7 +6850,10 @@ server.listen(PORT, () => {
             source: cam.source,
             site_name: siteName,
             event_type: cam.eventType,
-            threshold: cam.threshold || 0.36
+            threshold: cam.threshold || 0.36,
+            invert_direction: cam.invertDirection,
+            y_line_percent: cam.yLinePercent,
+            ignore_roi: cam.ignoreRoi
           })
         });
       } catch (err) {
@@ -6807,29 +6864,38 @@ server.listen(PORT, () => {
     console.error("[CCTV Boot] Failed to auto-start cameras list:", err);
   }
 
-  // Run initial daily closeout sweep to finalize any outstanding shifts from previous days
-  try {
-    const closed = database.autoCloseOutstandingShifts();
-    if (closed > 0) {
-      console.log(`[Startup Sweep] Finalized ${closed} outstanding shifts.`);
-    }
-  } catch (e) {
-    console.error("Initial daily closeout failed:", e);
-  }
-
-  // Schedule daily closeout sweep once every hour
-  setInterval(() => {
+  // Run 11:59 PM auto-checkout (all active check-ins for today) plus rollover catch-up for prior dates
+  let lastEodCloseoutDate = null;
+  let lastRolloverSweepDate = null;
+  const runAutoCloseoutSweep = (label) => {
     try {
-      const closed = database.autoCloseOutstandingShifts();
+      const now = new Date();
+      const todayStr = getLocalDateString(now);
+      const isEndOfDayCutoff = (now.getHours() === 23 && now.getMinutes() >= 59);
+      const shouldRunEod = isEndOfDayCutoff && lastEodCloseoutDate !== todayStr;
+      const shouldCatchUpRollover = lastRolloverSweepDate !== todayStr;
+
+      if (!shouldRunEod && !shouldCatchUpRollover) return;
+
+      const closed = database.autoCloseOutstandingShifts(
+        shouldRunEod ? { includeDate: todayStr } : {}
+      );
+      if (shouldRunEod) lastEodCloseoutDate = todayStr;
+      if (shouldCatchUpRollover) lastRolloverSweepDate = todayStr;
+
       if (closed > 0) {
+        invalidateCache('stats');
         io.emit('stats_updated');
         io.emit('attendance_updated');
-        console.log(`[Hourly Sweep] Auto-closed ${closed} outstanding shifts.`);
+        console.log(`[${label}] Auto-closed ${closed} missed check-out(s).`);
       }
     } catch (e) {
-      console.error("Scheduled closeout sweep failed:", e);
+      console.error(`[${label}] Auto-closeout sweep failed:`, e);
     }
-  }, 60 * 60 * 1000); // 1 hour
+  };
+
+  runAutoCloseoutSweep('Startup Sweep');
+  setInterval(() => runAutoCloseoutSweep('11:59 PM Auto-Checkout'), 30 * 1000);
 
   // ── Python API Watchdog ─────────────────────────────────────────────────────
   // Polls every 15 seconds. If the Python API was offline and just came back,

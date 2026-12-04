@@ -211,7 +211,7 @@
             <div class="table-control-left" style="flex: 1 1 320px; min-width: 320px;">
               <div class="search-wrapper">
                 <i data-lucide="search"></i>
-                <input type="text" id="camera-search-input" class="form-control" placeholder="Search by employee, site, or event type..." oninput="applyCameraFilters()">
+                <input type="text" id="camera-search-input" class="form-control" placeholder="Search by employee, site, or event type..." oninput="applyCameraFilters()" autocomplete="off" aria-autocomplete="none" autocorrect="off" autocapitalize="off" spellcheck="false">
               </div>
             </div>
             <div class="table-control-right" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -382,6 +382,6 @@
     lucide.createIcons();
   </script>
   <!-- Frontend Controller Script -->
-  <script src="app.js?v=2.4"></script>
+  <script src="app.js?v=2.5"></script>
 </body>
 </html>

@@ -103,7 +103,7 @@ def _restore_cameras():
                         cfg['source'],
                         cfg.get('site_name', 'Office'),
                         cfg.get('event_type', 'auto'),
-                        cfg.get('threshold', 0.36),
+                        max(float(cfg.get('threshold', 0.42)), 0.42),
                         node_server,
                         cfg.get('invert_direction', False),
                         cfg.get('y_line_percent'),

@@ -218,6 +218,60 @@ class FaceRecognitionModel:
             
         return faces, proc_frame
 
+    def detect_face_in_pose_crop(self, frame: np.ndarray, pose: Dict) -> Tuple[Optional[Face], Optional[np.ndarray], Optional[np.ndarray]]:
+        """Detect the best face inside a single person's upper-body crop.
+
+        Upscales small crops so closely spaced or partially turned people can be
+        detected and aligned sequentially one after another without losing accuracy.
+        Returns (face_in_crop_coords, crop_proc_frame, full_frame_bbox) or (None, None, None).
+        """
+        if frame is None or not pose or "body_bbox" not in pose:
+            return None, None, None
+        h, w = frame.shape[:2]
+        bx1, by1, bx2, by2 = pose["body_bbox"]
+        bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+
+        cx1 = max(0, int(bx1 - bw * 0.25))
+        cy1 = max(0, int(by1 - bh * 0.15))
+        cx2 = min(w, int(bx2 + bw * 0.25))
+        cy2 = min(h, int(by1 + bh * 0.55))
+        if cx2 - cx1 < 24 or cy2 - cy1 < 24:
+            return None, None, None
+
+        crop = frame[cy1:cy2, cx1:cx2]
+        ch, cw = crop.shape[:2]
+        upscale = max(1.0, 320.0 / max(ch, cw))
+        crop_in = cv2.resize(crop, (int(cw * upscale), int(ch * upscale)), interpolation=cv2.INTER_CUBIC) if upscale > 1.0 else crop
+
+        c_faces, c_proc = self.detect_faces(crop_in)
+        if not c_faces:
+            return None, None, None
+
+        hp = pose.get("head_point", ((bx1 + bx2) / 2.0, by1 + bh * 0.15))
+        proc_scale_x = crop_in.shape[1] / c_proc.shape[1]
+        proc_scale_y = crop_in.shape[0] / c_proc.shape[0]
+
+        best_face = None
+        best_full_bbox = None
+        min_dist = float('inf')
+        max_allowed = max(55.0, bw * 0.65)
+        for cf in c_faces:
+            fx1 = cx1 + (cf.bbox[0] * proc_scale_x) / upscale
+            fy1 = cy1 + (cf.bbox[1] * proc_scale_y) / upscale
+            fx2 = cx1 + (cf.bbox[2] * proc_scale_x) / upscale
+            fy2 = cy1 + (cf.bbox[3] * proc_scale_y) / upscale
+            fcx = (fx1 + fx2) / 2.0
+            fcy = (fy1 + fy2) / 2.0
+            dist = ((fcx - hp[0]) ** 2 + (fcy - hp[1]) ** 2) ** 0.5
+            if dist <= max_allowed and dist < min_dist:
+                min_dist = dist
+                best_face = cf
+                best_full_bbox = np.array([fx1, fy1, fx2, fy2], dtype=np.float32)
+
+        if best_face is None:
+            return None, None, None
+        return best_face, c_proc, best_full_bbox
+
     def extract_embedding_for_face(self, frame: np.ndarray, face: Face) -> Face:
         """Run recognition (embedding extraction) on a single pre-detected face.
         
@@ -310,7 +364,7 @@ class FaceRecognitionModel:
             self.pose_session = None
             self.pose_model = None
 
-    def detect_poses(self, frame: np.ndarray, conf: float = 0.38, imgsz: int = 480) -> List[Dict]:
+    def detect_poses(self, frame: np.ndarray, conf: float = 0.28, imgsz: int = 480, nms_iou: float = 0.55) -> List[Dict]:
         """Detect person full bodies, head keypoints, torso, and leg/feet keypoints.
         Ultra-fast ~7.8ms DirectML GPU / CPU ONNX Runtime pipeline with human anatomy validation.
         """
@@ -321,37 +375,42 @@ class FaceRecognitionModel:
             
         h, w = frame.shape[:2]
         try:
-            # Fast letterbox/resize to imgsz
-            img = cv2.resize(frame, (imgsz, imgsz))
-            blob = cv2.dnn.blobFromImage(img, 1.0 / 255.0, (imgsz, imgsz), swapRB=True, crop=False)
-            
+            # Aspect-preserving letterbox resize so 16:9 CCTV frames are never squashed
+            scale = min(float(imgsz) / max(w, 1), float(imgsz) / max(h, 1))
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            dw, dh = (imgsz - nw) // 2, (imgsz - nh) // 2
+            resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+            canvas = np.full((imgsz, imgsz, 3), 114, dtype=np.uint8)
+            canvas[dh:dh + nh, dw:dw + nw] = resized
+            blob = cv2.dnn.blobFromImage(canvas, 1.0 / 255.0, (imgsz, imgsz), swapRB=True, crop=False)
+
             # Direct C++ ONNX inference synchronized across camera threads
             with self.onnx_lock:
                 preds = self.pose_session.run(None, {'images': blob})[0]  # shape: (1, 56, anchors)
-            
+
             p = preds[0].T  # shape: (anchors, 56)
             scores = p[:, 4]
             mask = scores > conf
             p = p[mask]
             if len(p) == 0:
                 return []
-                
+
             scores = p[:, 4]
             cx, cy, bw, bh = p[:, 0], p[:, 1], p[:, 2], p[:, 3]
-            
-            scale_x = w / imgsz
-            scale_y = h / imgsz
-            
-            x1 = (cx - bw / 2.0) * scale_x
-            y1 = (cy - bh / 2.0) * scale_y
-            x2 = (cx + bw / 2.0) * scale_x
-            y2 = (cy + bh / 2.0) * scale_y
-            
+
+            x1 = (cx - bw / 2.0 - dw) / scale
+            y1 = (cy - bh / 2.0 - dh) / scale
+            x2 = (cx + bw / 2.0 - dw) / scale
+            y2 = (cy + bh / 2.0 - dh) / scale
+
             boxes = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
-            indices = cv2.dnn.NMSBoxes(boxes, scores.tolist(), conf, 0.45)
+            indices = cv2.dnn.NMSBoxes(boxes, scores.tolist(), conf, nms_iou)
             if len(indices) == 0:
                 return []
-                
+
+            to_x = lambda v: float(np.clip((v - dw) / scale, 0.0, float(w)))
+            to_y = lambda v: float(np.clip((v - dh) / scale, 0.0, float(h)))
+
             poses = []
             for idx in np.array(indices).flatten():
                 row = p[idx]
@@ -362,45 +421,70 @@ class FaceRecognitionModel:
                 bh_box = by2 - by1
                 if bw_box < 20 or bh_box < 35:
                     continue
-                # Human person aspect ratio: standing or walking human is taller than wide (filters out horizontal parked vehicles)
-                if bw_box > bh_box * 1.15:
-                    continue
                 # Extract 17 keypoints: [x, y, visibility]
                 kpts = row[5:].reshape(-1, 3)
-                # Require at least 2 valid keypoints with confidence > 0.25 (filters out inanimate objects)
-                if np.sum(kpts[:, 2] > 0.25) < 2:
+                kpt_conf = 0.25
+                valid_kpts = int(np.sum(kpts[:, 2] > kpt_conf))
+                # Require stronger keypoint evidence on lower-confidence detections (filters parked vehicles/objects)
+                min_kpts = 3 if score < 0.40 else 2
+                if valid_kpts < min_kpts:
                     continue
-                
+                # Allow slightly wider upper-body boxes when clipped at the bottom edge with clear upper-body keypoints
+                max_aspect = 1.55 if (by2 >= h * 0.94 and valid_kpts >= 5) else 1.15
+                if bw_box > bh_box * max_aspect:
+                    continue
+
                 # Head: Nose (0), or Eyes (1, 2)
                 nose = kpts[0]
-                if nose[0] > 0 and nose[1] > 0:
-                    head_x = float(nose[0] * scale_x)
-                    head_y = float(nose[1] * scale_y)
-                elif kpts[1][0] > 0 and kpts[2][0] > 0:
-                    head_x = float((kpts[1][0] + kpts[2][0]) / 2.0 * scale_x)
-                    head_y = float((kpts[1][1] + kpts[2][1]) / 2.0 * scale_y)
+                if nose[2] > kpt_conf and nose[0] > 0 and nose[1] > 0:
+                    head_x = to_x(nose[0])
+                    head_y = to_y(nose[1])
+                elif kpts[1][2] > kpt_conf and kpts[2][2] > kpt_conf and kpts[1][0] > 0 and kpts[2][0] > 0:
+                    head_x = to_x((kpts[1][0] + kpts[2][0]) / 2.0)
+                    head_y = to_y((kpts[1][1] + kpts[2][1]) / 2.0)
                 else:
                     head_x = float((bx1 + bx2) / 2.0)
                     head_y = float(by1 + (by2 - by1) * 0.15)
-                
+
                 # Shoulders (5, 6)
-                valid_shoulders = [float(kpts[s][1] * scale_y) for s in (5, 6) if kpts[s][1] > 0]
+                valid_shoulders_x = [to_x(kpts[s][0]) for s in (5, 6) if kpts[s][1] > 0 and kpts[s][2] > kpt_conf]
+                valid_shoulders = [to_y(kpts[s][1]) for s in (5, 6) if kpts[s][1] > 0 and kpts[s][2] > kpt_conf]
+                shoulders_x = float(np.mean(valid_shoulders_x)) if valid_shoulders_x else float((bx1 + bx2) / 2.0)
                 shoulders_y = float(np.mean(valid_shoulders)) if valid_shoulders else None
-                
+
                 # Hips (11, 12)
-                valid_hips = [float(kpts[hp][1] * scale_y) for hp in (11, 12) if kpts[hp][1] > 0]
+                valid_hips_x = [to_x(kpts[hp][0]) for hp in (11, 12) if kpts[hp][1] > 0 and kpts[hp][2] > kpt_conf]
+                valid_hips = [to_y(kpts[hp][1]) for hp in (11, 12) if kpts[hp][1] > 0 and kpts[hp][2] > kpt_conf]
+                avg_hip_x = float(np.mean(valid_hips_x)) if valid_hips_x else shoulders_x
                 avg_hip_y = float(np.mean(valid_hips)) if valid_hips else None
-                
+
+                # Mid-chest level (approx. 30% down from shoulders toward hips; falls back gracefully when lower body exits bottom edge)
+                if shoulders_y is not None and avg_hip_y is not None and avg_hip_y > shoulders_y:
+                    chest_x = 0.7 * shoulders_x + 0.3 * avg_hip_x
+                    chest_y = shoulders_y + 0.30 * (avg_hip_y - shoulders_y)
+                elif shoulders_y is not None:
+                    chest_x = shoulders_x
+                    chest_y = shoulders_y + 0.18 * max(0.0, by2 - shoulders_y)
+                else:
+                    chest_x = float((bx1 + bx2) / 2.0)
+                    chest_y = float(by1 + 0.35 * (by2 - by1))
+
                 # Knees (13, 14)
-                valid_knees = [float(kpts[k][1] * scale_y) for k in (13, 14) if kpts[k][1] > 0]
+                valid_knees = [to_y(kpts[k][1]) for k in (13, 14) if kpts[k][1] > 0 and kpts[k][2] > kpt_conf]
                 knees_y = float(np.mean(valid_knees)) if valid_knees else None
-                
+
                 # Ankles (15, 16)
-                valid_ankles = [k for k in (kpts[15], kpts[16]) if k[1] > 0]
+                valid_ankles = [k for k in (kpts[15], kpts[16]) if k[0] > 0 and k[1] > 0 and k[2] > kpt_conf]
                 if valid_ankles:
-                    feet_x = float(np.mean([k[0] * scale_x for k in valid_ankles]))
-                    feet_y = float(max([k[1] * scale_y for k in valid_ankles]))
-                    ankles_y = feet_y
+                    feet_x = float(np.mean([to_x(k[0]) for k in valid_ankles]))
+                    ankle_y = float(max(to_y(k[1]) for k in valid_ankles))
+                    # When a close walker's body clips off the bottom edge, trust by2 over high/occluded ankle predictions
+                    if by2 >= h * 0.96 and ankle_y < h * 0.88:
+                        feet_y = float(by2)
+                        ankles_y = None
+                    else:
+                        feet_y = ankle_y
+                        ankles_y = ankle_y
                 else:
                     feet_x = float((bx1 + bx2) / 2.0)
                     feet_y = float(by2)
@@ -418,12 +502,14 @@ class FaceRecognitionModel:
                     "body_bbox": [bx1, by1, bx2, by2],
                     "score": score,
                     "head_point": (int(head_x), int(head_y)),
+                    "chest_point": (int(chest_x), int(chest_y)),
                     "feet_point": (int(feet_x), int(feet_y)),
                     "knees_y": knees_y,
                     "ankles_y": ankles_y,
                     "ground_y": feet_y,
                     "is_seated": is_seated,
-                    "shoulders_y": shoulders_y
+                    "shoulders_y": shoulders_y,
+                    "hips_y": avg_hip_y
                 })
             return poses
         except Exception as e:

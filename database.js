@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const XLSX = require('xlsx');
+const { randomUUID } = require('node:crypto');
 
 const DB_PATH = path.join(__dirname, 'data.json');
 const BACKUPS_DIR = path.join(__dirname, 'backups');
@@ -760,8 +761,21 @@ class Database {
         const checkOut = new Date(checkOutTime);
         
         if (checkInTime && checkOutTime && !isNaN(checkIn.getTime()) && !isNaN(checkOut.getTime()) && checkIn.getTime() > 86400000 && checkOut.getTime() > 86400000) {
+          // For 11:59 PM auto-checkouts, cap shift math at scheduled shiftEnd when check-in occurred before shiftEnd
+          let effectiveCheckOut = checkOut;
+          if (record && record.autoCheckedOut && shiftEnd && shiftEnd.includes(':')) {
+            try {
+              const baseDateStr = dateStr || getLocalDateString(checkIn);
+              const [shEndH, shEndM] = shiftEnd.split(':').map(Number);
+              const shiftEndDate = new Date(`${baseDateStr}T${String(shEndH).padStart(2, '0')}:${String(shEndM).padStart(2, '0')}:00`);
+              if (!isNaN(shiftEndDate.getTime()) && checkIn < shiftEndDate && effectiveCheckOut > shiftEndDate) {
+                effectiveCheckOut = shiftEndDate;
+              }
+            } catch (e) {}
+          }
+
           // Total decimal hours worked
-          let diffMs = checkOut - checkIn;
+          let diffMs = effectiveCheckOut - checkIn;
           
           // Deduct lunch break duration if both lunchOut and lunchIn are populated
           if (record && record.lunchOut && record.lunchIn) {
@@ -795,13 +809,14 @@ class Database {
     
     const isOfficeStaff = employee.modeOfWork && employee.modeOfWork.toLowerCase().trim() === 'office staff';
     const isEligible = employee.otEligible !== undefined ? (employee.otEligible === true || employee.otEligible === 'true') : !isOfficeStaff;
+    const isAutoClosed = !!(record && record.autoCheckedOut);
     
     const forceHalfDay = record && record.status === 'half-day leave';
     if (totalHours >= F && !forceHalfDay) {
       // Full Day + Overtime
       isFullDay = true;
       regularHours = F;
-      if (!isEligible) {
+      if (!isEligible || isAutoClosed) {
         otHours = 0.0;
         calculatedWage = dailyRate;
       } else {
@@ -937,7 +952,7 @@ class Database {
     if (!db.cameraEvents) db.cameraEvents = [];
 
     // Ensure event metadata
-    event.id = event.id || `cam_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+    event.id = event.id || `cam_${randomUUID()}`;
     event.employeeName = event.employeeName || '';
     event.eventType = event.eventType || 'entry';
     event.siteName = event.siteName || 'Office';
@@ -1207,9 +1222,7 @@ class Database {
       }
     }
     
-    // Filter out auto-checkout punches
-    record.punches = record.punches.filter(p => !p.messageText || !p.messageText.includes('System Auto-Checkout'));
-    
+    // Preserve chronological punches (including explicit 'Auto' 11:59 PM checkouts)
     // Sort punches chronologically
     record.punches.sort((a, b) => new Date(a.time) - new Date(b.time));
   }
@@ -1288,9 +1301,17 @@ class Database {
           this.ensurePunches(existing);
           this.ensurePunches(record);
 
-          // Filter out auto-checkouts
-          const cleanExistingPunches = existing.punches.filter(p => !p.messageText || !p.messageText.includes('System Auto-Checkout'));
+          // Filter out prior Auto-Checkout punches only when an incoming real check-out replaces them
           const cleanIncomingPunches = record.punches.filter(p => !p.messageText || !p.messageText.includes('System Auto-Checkout'));
+          const hasRealOutPunch = cleanIncomingPunches.some(p => p.type === 'out' && p.source !== 'Auto');
+          const cleanExistingPunches = hasRealOutPunch
+            ? existing.punches.filter(p => p.source !== 'Auto' && (!p.messageText || (!p.messageText.includes('System Auto-Checkout') && !p.messageText.includes('Auto Check-Out'))))
+            : [...existing.punches];
+          if (hasRealOutPunch) {
+            record.autoCheckedOut = false;
+          } else if (existing.autoCheckedOut) {
+            record.autoCheckedOut = true;
+          }
 
           // Combine and de-duplicate punches by time and type
           const combinedPunches = [...cleanExistingPunches, ...cleanIncomingPunches];
@@ -2004,57 +2025,110 @@ class Database {
     }
   }
 
-  // Auto-close outstanding check-ins from previous days
-  autoCloseOutstandingShifts() {
+  // Auto-close active check-ins at 11:59 PM local time and catch up any missed previous days
+  autoCloseOutstandingShifts(options = {}) {
     const db = this.read();
-    const settings = this.getSettings();
     const todayStr = getLocalDateString();
-    
-    // Find all attendance records from previous days that are checked-in but not checked-out
-    const pendingLogs = db.attendance.filter(log => log.date < todayStr && log.checkIn && !log.checkOut);
-    
+    const includeDate = options && options.includeDate ? String(options.includeDate) : null;
+
+    const isStillCheckedIn = (log) => {
+      if (!log || !log.date) return false;
+      const inWindow = includeDate ? (log.date < todayStr || log.date <= includeDate) : (log.date < todayStr);
+      if (!inWindow) return false;
+      if (log.status === 'absent' || log.status === 'leave') return false;
+      if (log.status === 'late' && !log.scannedCheckIn && !log.checkIn) return false;
+
+      const punches = Array.isArray(log.punches)
+        ? [...log.punches].sort((a, b) => new Date(a.time) - new Date(b.time))
+        : [];
+      if (punches.length > 0) {
+        return punches[punches.length - 1].type === 'in';
+      }
+      return Boolean(log.checkIn && !log.checkOut);
+    };
+
+    const pendingLogs = (db.attendance || []).filter(isStillCheckedIn);
     if (pendingLogs.length === 0) return 0;
-    
+
     let closedCount = 0;
     pendingLogs.forEach(log => {
-      const employee = db.employees.find(e => e.id === log.employeeId);
+      const employee = (db.employees || []).find(e => e.id === log.employeeId);
       if (!employee) return;
-      
-      // Auto checkout at the scheduled shiftEndTime
-      const endTime = settings.shiftEndTime || "17:00";
-      const autoCheckoutTimestamp = `${log.date}T${endTime}:00.000Z`;
-      
-      log.checkOut = autoCheckoutTimestamp;
-      log.messageText = log.messageText ? `${log.messageText} | [System Auto-Checkout: Missed check-out]` : "[System Auto-Checkout: Missed check-out]";
-      
-      const index = db.attendance.findIndex(a => a.id === log.id);
-      if (index >= 0) {
-        try {
-          const shiftMath = this.calculateShift(employee, log.checkIn, log.checkOut, log);
-          db.attendance[index] = {
-            ...db.attendance[index],
-            checkOut: log.checkOut,
-            duration: shiftMath.durationMinutes,
-            regularHours: shiftMath.regularHours,
-            otHours: shiftMath.otHours,
-            extraHours: shiftMath.extraHours,
-            isHalfDay: shiftMath.isHalfDay,
-            isFullDay: shiftMath.isFullDay,
-            calculatedWage: shiftMath.calculatedWage,
-            messageText: log.messageText,
-            status: "completed"
-          };
-          closedCount++;
-        } catch (e) {
-          console.error(`Failed to auto-close shift for ${employee.name}:`, e);
+
+      // Record auto-checkout at 11:59 PM local time on that record's date
+      const eodLocal = new Date(`${log.date}T23:59:00`);
+      let checkoutMs = !isNaN(eodLocal.getTime()) ? eodLocal.getTime() : Date.now();
+      if (log.checkIn) {
+        const checkInMs = new Date(log.checkIn).getTime();
+        if (!isNaN(checkInMs) && checkoutMs < checkInMs) {
+          checkoutMs = checkInMs;
         }
       }
+      const autoCheckoutTimestamp = new Date(checkoutMs).toISOString();
+
+      const index = db.attendance.findIndex(a => a.id === log.id);
+      if (index < 0) return;
+
+      try {
+        const existingRecord = db.attendance[index];
+        const punches = Array.isArray(existingRecord.punches) ? [...existingRecord.punches] : [];
+        if (punches.length === 0 && existingRecord.checkIn) {
+          punches.push({
+            time: existingRecord.checkIn,
+            type: 'in',
+            siteName: existingRecord.siteName || '—',
+            messageText: existingRecord.messageText || 'Check-In',
+            source: existingRecord.scannedCheckIn ? 'Selfie' : 'WhatsApp'
+          });
+        }
+        punches.push({
+          time: autoCheckoutTimestamp,
+          type: 'out',
+          siteName: existingRecord.siteName || 'System',
+          messageText: 'Auto Check-Out (11:59 PM)',
+          source: 'Auto'
+        });
+        punches.sort((a, b) => new Date(a.time) - new Date(b.time));
+
+        const updatedNote = existingRecord.messageText
+          ? (existingRecord.messageText.includes('Auto Check-Out') ? existingRecord.messageText : `${existingRecord.messageText} | [Auto Check-Out: 11:59 PM]`)
+          : '[Auto Check-Out: 11:59 PM]';
+
+        const updatedDraft = {
+          ...existingRecord,
+          checkOut: autoCheckoutTimestamp,
+          punches,
+          autoCheckedOut: true,
+          messageText: updatedNote
+        };
+
+        const shiftMath = this.calculateShift(employee, updatedDraft.checkIn, updatedDraft.checkOut, updatedDraft);
+        const preservedStatus = (existingRecord.isLate || existingRecord.status === 'Late Check-in' || existingRecord.status === 'late')
+          ? 'Late Check-in'
+          : (shiftMath.isHalfDay ? 'half-day leave' : 'completed');
+
+        db.attendance[index] = {
+          ...updatedDraft,
+          duration: shiftMath.durationMinutes,
+          regularHours: shiftMath.regularHours,
+          otHours: shiftMath.otHours,
+          extraHours: shiftMath.extraHours,
+          isHalfDay: shiftMath.isHalfDay,
+          isFullDay: shiftMath.isFullDay,
+          calculatedWage: shiftMath.calculatedWage,
+          isEarlyCheckout: false,
+          status: preservedStatus
+        };
+        closedCount++;
+      } catch (e) {
+        console.error(`Failed to auto-close shift for ${employee.name}:`, e);
+      }
     });
-    
+
     if (closedCount > 0) {
-      this.writeAtomic(db);
-      this.syncToExcel();
-      console.log(`[Auto-Closeout] Successfully finalized ${closedCount} active check-ins from previous days.`);
+      this.writeAtomic(db, true);
+      this.syncToExcelAsync();
+      console.log(`[Auto-Closeout] Finalized ${closedCount} open check-in(s) at 11:59 PM cutoff.`);
     }
     return closedCount;
   }

@@ -19,26 +19,6 @@
     "y_line_percent": null,
     "ignore_roi": null
   },
-  "cctv_1782877970642_977363": {
-    "name": "Gate 3 Exit",
-    "source": "rtsps://admin:Gateway%40123@192.168.1.242:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
-    "site_name": "INTEREXT OFFICE",
-    "event_type": "exit",
-    "threshold": 0.36,
-    "invert_direction": false,
-    "y_line_percent": null,
-    "ignore_roi": null
-  },
-  "cctv_1782877972041_634624": {
-    "name": "Gate 3 Entry",
-    "source": "rtsps://admin:Gateway%40123@192.168.1.243:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",
-    "site_name": "INTEREXT OFFICE",
-    "event_type": "entry",
-    "threshold": 0.36,
-    "invert_direction": false,
-    "y_line_percent": null,
-    "ignore_roi": null
-  },
   "cctv_1782877973439_959769": {
     "name": "Gate 1 Entry",
     "source": "rtsps://admin:Gateway%40123@192.168.1.244:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif",

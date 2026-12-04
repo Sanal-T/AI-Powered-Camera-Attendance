@@ -369,8 +369,28 @@ document.addEventListener('keydown', function(event) {
 // ==========================================================================
 // BOOTSTRAP INITIALIZATION
 // ==========================================================================
+function disableSearchInputSuggestions() {
+  const inputs = document.querySelectorAll(
+    'input[id$="-search-input"], input.payroll-col-filter, .search-wrapper input'
+  );
+  const nonce = Date.now().toString(36);
+  inputs.forEach((input, idx) => {
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('aria-autocomplete', 'none');
+    input.setAttribute('autocorrect', 'off');
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('spellcheck', 'false');
+    input.setAttribute('data-lpignore', 'true');
+    input.setAttribute('data-form-type', 'other');
+    if (!input.getAttribute('name')) {
+      input.setAttribute('name', `filter_${nonce}_${idx}`);
+    }
+  });
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   console.log("Bootstrap Dashboard initializations...");
+  disableSearchInputSuggestions();
   
   // Set mobile portal absolute URL dynamically based on current origin
   const mobilePortalUrlEl = document.getElementById('mobile-portal-url');
@@ -1431,6 +1451,30 @@ async function loadAttendanceLogs() {
   }
 }
 
+const PRESENT_ATTENDANCE_STATUSES = [
+  'checked-in',
+  'completed',
+  'Late Check-in',
+  'Early Check-out',
+  'half-day leave',
+  'out-for-lunch'
+];
+
+function isPresentAttendanceRow(row) {
+  if (!row) return false;
+  if (PRESENT_ATTENDANCE_STATUSES.includes(row.status)) return true;
+  if (row.status === 'late' && Boolean(row.checkIn)) return true;
+  return Boolean(row.checkIn && row.status !== 'absent' && row.status !== 'leave');
+}
+
+function matchesAttendanceStatusFilter(row, statusFilter) {
+  if (!statusFilter) return true;
+  if (statusFilter === 'completed') {
+    return isPresentAttendanceRow(row);
+  }
+  return row.status === statusFilter;
+}
+
 // Master Log Filter Engine
 function applyFiltersLogs() {
   const searchQuery = document.getElementById('log-search-input')?.value.toLowerCase().trim() || '';
@@ -1440,7 +1484,7 @@ function applyFiltersLogs() {
   let filtered = [...state.attendance];
   
   if (statusFilter) {
-    filtered = filtered.filter(row => row.status === statusFilter);
+    filtered = filtered.filter(row => matchesAttendanceStatusFilter(row, statusFilter));
   }
   
   if (siteFilter) {
@@ -1628,7 +1672,7 @@ function applyFiltersPunches() {
   let filtered = [...state.attendance];
   
   if (statusFilter) {
-    filtered = filtered.filter(row => row.status === statusFilter);
+    filtered = filtered.filter(row => matchesAttendanceStatusFilter(row, statusFilter));
   }
   
   if (countFilter) {
@@ -2807,7 +2851,7 @@ function showMetricEmployees(metricType) {
       });
     } else if (metricType === 'present') {
       modalTitle = "Present Today";
-      list = attendance.filter(a => a.status === 'checked-in' || a.status === 'completed' || (a.status === 'late' && a.checkIn) || a.status === 'Late Check-in' || a.status === 'Early Check-out' || a.status === 'half-day leave').map(a => ({
+      list = attendance.filter(isPresentAttendanceRow).map(a => ({
         name: a.employeeName,
         checkIn: a.checkIn,
         checkOut: a.checkOut,
@@ -6695,7 +6739,6 @@ let lastScannedEmployee = null;
 let lastScanTime = 0;
 const lastScannedEmployees = {}; // Track per-employee scan timestamps to support multiple faces
 let isAutoScanningFrame = false;
-let globalScanCooldownUntil = 0;
 
 function toggleAutoScan() {
   const checkbox = document.getElementById('webcam-autoscan');
@@ -6770,7 +6813,6 @@ function stopAutoScanLoop() {
 }
 
 async function captureAndRecognizeFaceAuto() {
-  if (Date.now() < globalScanCooldownUntil) return; // Skip scanning during cool-down
   const video = document.getElementById('webcam-feed');
   const canvas = document.getElementById('webcam-canvas');
   if (!video || !canvas || !webcamStream) return;
@@ -6819,7 +6861,6 @@ async function captureAndRecognizeFaceAuto() {
         }
       ];
       
-      let recognizedAny = false;
       matches.forEach(match => {
         if (!match.success || !match.employee) return;
         
@@ -6831,7 +6872,6 @@ async function captureAndRecognizeFaceAuto() {
         }
         
         lastScannedEmployees[empId] = now;
-        recognizedAny = true;
         
         // Also keep legacy single-employee compatibility variables updated
         lastScannedEmployee = empId;
@@ -6840,10 +6880,6 @@ async function captureAndRecognizeFaceAuto() {
         showFloatingNotification(match.employee.name, match.confidence, match.eventType);
       });
       
-      if (recognizedAny) {
-        // Pause scanning for 3.5 seconds to let the worker walk away
-        globalScanCooldownUntil = Date.now() + 3500;
-      }
     } else if (result.message && result.message !== 'Face not recognized' && result.message !== 'No matching employee found' && result.message !== 'No face detected') {
       const now = Date.now();
       const rejectionKey = `${result.message}`;
