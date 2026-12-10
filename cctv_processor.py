@@ -905,13 +905,6 @@ class CCTVStreamProcessor(threading.Thread):
         self._detection_queue = queue.Queue(maxsize=6)
         self._inference_thread = None
 
-        # Shared frame ring-buffer: avoids copying the full frame into every track.
-        # Size=32 covers ~3-4 seconds; supports simultaneous tracks with half the RAM.
-        self._frame_ring = []          # list of np.ndarray (no copy on insert)
-        self._frame_ring_idx = 0       # next write position
-        self._frame_ring_size = 32
-        self._frame_ring_lock = threading.Lock()
-
         # Rolling continuous video buffer for 4-6 second MP4 clips (90 frames @ 10 FPS = 9s window)
         self.video_ring = deque(maxlen=90)
         self.video_ring_lock = threading.Lock()
@@ -1115,16 +1108,6 @@ class CCTVStreamProcessor(threading.Thread):
                     self._last_proc_frame_time = frame_time
                     self._last_infer_t = time.time()
 
-                    # Store frame in shared ring buffer (no copy — ring holds references)
-                    with self._frame_ring_lock:
-                        idx = self._frame_ring_idx % self._frame_ring_size
-                        if len(self._frame_ring) < self._frame_ring_size:
-                            self._frame_ring.append(frame)
-                        else:
-                            self._frame_ring[idx] = frame
-                        self._frame_ring_idx += 1
-                        ring_ref_idx = idx  # tracker will use this index
-
                     # Ultra-fast YOLO11n-pose DirectML GPU engine (~6.5ms on RTX 5060)
                     h, w = frame.shape[:2]
                     raw_poses = self.model.detect_poses(frame, conf=0.45, imgsz=480)
@@ -1194,7 +1177,7 @@ class CCTVStreamProcessor(threading.Thread):
                         p_idx = face_to_pose.get(f_idx, -1)
                         best_p = active_poses[p_idx] if p_idx >= 0 else None
                         det_obj = self._build_face_detection(
-                            frame, w, h, bbox_scaled, face, proc_frame, best_p, ring_ref_idx
+                            frame, w, h, bbox_scaled, face, proc_frame, best_p
                         )
                         if det_obj is not None:
                             detections.append(det_obj)
@@ -1217,7 +1200,7 @@ class CCTVStreamProcessor(threading.Thread):
                                 continue
 
                             det_obj = self._build_face_detection(
-                                frame, w, h, crop_full_bbox, crop_face, crop_proc, p, ring_ref_idx
+                                frame, w, h, crop_full_bbox, crop_face, crop_proc, p
                             )
                             if det_obj is not None:
                                 matched_pose_indices.add(p_idx)
@@ -1257,7 +1240,6 @@ class CCTVStreamProcessor(threading.Thread):
                                 "best_score": 0.0,
                                 "liveness": True,
                                 "roi_ignored": False,
-                                "ring_idx": ring_ref_idx,
                                 "face_obj": None,
                                 "enhanced_frame": proc_frame,
                             })
@@ -1282,14 +1264,14 @@ class CCTVStreamProcessor(threading.Thread):
 
                     # Push to queue (non-blocking: drop if tracker hasn't consumed yet)
                     try:
-                        self._detection_queue.put_nowait((detections, ring_ref_idx, frame, frame_time))
+                        self._detection_queue.put_nowait((detections, frame, frame_time))
                     except queue.Full:
                         try:
                             self._detection_queue.get_nowait()
                             self.dropped_batches += 1
                         except queue.Empty:
                             pass
-                        self._detection_queue.put_nowait((detections, ring_ref_idx, frame, frame_time))
+                        self._detection_queue.put_nowait((detections, frame, frame_time))
 
                 except Exception as e:
                     logger.error(f"[{self.name}] Error in inference loop: {e}")
@@ -1305,7 +1287,7 @@ class CCTVStreamProcessor(threading.Thread):
             try:
                 # Block up to 0.4s waiting for the next detection batch
                 try:
-                    detections, ring_ref_idx, frame, frame_time = self._detection_queue.get(timeout=0.4)
+                    detections, frame, frame_time = self._detection_queue.get(timeout=0.4)
                 except queue.Empty:
                     # Periodically expire stale tracks even during idle periods (prevents dead track lingering)
                     self.expire_stale_tracks(time.time(), self.latest_sample[1])
@@ -1410,7 +1392,7 @@ class CCTVStreamProcessor(threading.Thread):
                 self._id_cache.pop(tid, None)
                 del self.tracks[tid]
 
-    def _build_face_detection(self, frame, w, h, bbox_scaled, face_obj, enhanced_frame, matched_pose, ring_ref_idx):
+    def _build_face_detection(self, frame, w, h, bbox_scaled, face_obj, enhanced_frame, matched_pose):
         """Construct a detection payload combining face geometry, liveness, ROI check, and body/leg pose."""
         x1_s, y1_s, x2_s, y2_s = map(int, bbox_scaled)
         cx_s = int((x1_s + x2_s) / 2)
@@ -1478,7 +1460,6 @@ class CCTVStreamProcessor(threading.Thread):
             "best_score": 0.0,
             "liveness": liveness,
             "roi_ignored": False,
-            "ring_idx": ring_ref_idx,
             "face_obj": face_obj,
             "enhanced_frame": enhanced_frame,
         }
@@ -1819,10 +1800,6 @@ class CCTVStreamProcessor(threading.Thread):
         det["emp_id"] = resolved_emp
         det["confidence"] = resolved_conf
 
-        # Store only a lightweight reference index into the shared ring buffer
-        # instead of copying the full frame into each track dictionary.
-        ring_ref = det.get("ring_idx", None)
-
         curr_head = det.get("head_point", det["centroid"])
         curr_leg = det.get("feet_point", (det["centroid"][0], det["centroid"][1] + 120))
         curr_chest = det.get("chest_point") or _resolve_track_chest(
@@ -1871,9 +1848,8 @@ class CCTVStreamProcessor(threading.Thread):
             # Best quality tracking variables
             "best_area": area,
             "best_frame": frame.copy() if frame is not None else None,
-            "best_ring_ref": ring_ref,
             "best_bbox": det["bbox"],
-            "review_face": (frame.copy(), det["bbox"], area, det.get("body_bbox")) if face_obj is not None and det["liveness"] and frame is not None else None,
+            "review_face": (frame.copy(), det["bbox"], area, det.get("body_bbox"), now) if face_obj is not None and det["liveness"] and frame is not None else None,
             "best_body_bbox": det.get("body_bbox"),
             "best_recognized_frame": frame.copy() if (best_match and best_score >= self.threshold and frame is not None) else None,
             "best_recognized_bbox": det["bbox"] if (best_match and best_score >= self.threshold) else None,
@@ -2028,7 +2004,7 @@ class CCTVStreamProcessor(threading.Thread):
 
         if leg_y_start >= int(h * 0.78) - 10 and curr_leg_y <= int(h * 0.78) - 20 and (leg_y_start - curr_leg_y >= 20):
             tag = "Fallback Path" if is_fallback else "Motion Track"
-            logger.info(
+            logger.debug(
                 f"[{self.name}] [{tag}] Ignoring inward entry motion on exit-only camera "
                 f"(leg={leg_y_start:.0f}->{curr_leg_y:.0f}, zone_y={zone_y_top})"
             )
@@ -2233,7 +2209,6 @@ class CCTVStreamProcessor(threading.Thread):
         if is_better and (face_obj is not None or track.get("review_face") is None):
             track["best_area"] = area
             track["best_frame"] = frame  # keep reference; copy only at confirm time
-            track["best_ring_ref"] = det.get("ring_idx")
             track["best_bbox"] = det["bbox"]
             track["best_body_bbox"] = det.get("body_bbox")
 
@@ -2243,7 +2218,7 @@ class CCTVStreamProcessor(threading.Thread):
         review_face = track.get("review_face")
         if (face_obj is not None and det["liveness"] and frame is not None
                 and (review_face is None or area > review_face[2])):
-            track["review_face"] = (frame.copy(), det["bbox"], area, det.get("body_bbox"))
+            track["review_face"] = (frame.copy(), det["bbox"], area, det.get("body_bbox"), now)
         
         if face_obj is not None:
             track["rec_attempts"] = track.get("rec_attempts", 0)
@@ -2495,7 +2470,6 @@ class CCTVStreamProcessor(threading.Thread):
                     if frame is not None and track.get("best_recognized_frame") is None and (det.get("face_obj") is not None or track.get("review_face") is None):
                         track["best_area"] = area
                         track["best_frame"] = frame
-                        track["best_ring_ref"] = det.get("ring_idx")
                         track["best_bbox"] = det["bbox"]
                         track["best_body_bbox"] = det.get("body_bbox")
                         track["best_frame_time"] = now
@@ -2722,6 +2696,8 @@ class CCTVStreamProcessor(threading.Thread):
 
         # Extract dynamic video clip spanning from recognition/approach through completed crossing (+2.0s post-roll)
         t_photo = track.get("best_recognized_time") or track.get("best_frame_time") or track.get("crossing_time") or time.time()
+        if is_unknown and review_face is not None:
+            t_photo = review_face[4]
         t_cross = track.get("crossing_time") or time.time()
         t_first = min(t_photo, t_cross)
         t_last = max(t_photo, t_cross)
@@ -2737,12 +2713,12 @@ class CCTVStreamProcessor(threading.Thread):
         # Slice video and report attendance asynchronously in background thread so tracking thread is never blocked
         threading.Thread(
             target=self._slice_and_report_attendance,
-            args=(t_start, t_end, t_photo, t_cross, emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64),
+            args=(t_start, t_end, t_photo, t_cross, emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64, target_frame if is_unknown and review_face is not None else None),
             daemon=True,
             name=f"vid-slice-{tid}"
         ).start()
 
-    def _slice_and_report_attendance(self, t_start, t_end, t_photo, t_cross, emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64):
+    def _slice_and_report_attendance(self, t_start, t_end, t_photo, t_cross, emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64, review_frame=None):
         try:
             # Ensure post-roll frames after t_last have landed in video_ring (up to 2.0s wait)
             time_to_wait = t_end - time.time()
@@ -2752,20 +2728,15 @@ class CCTVStreamProcessor(threading.Thread):
             with self.video_ring_lock:
                 ring_list = list(self.video_ring)
 
-            frames_buffer = []
-            if ring_list:
-                # Dynamic slice: include all frames from t_start to t_end
-                frames_buffer = [f for t_v, f in ring_list if t_start <= t_v <= t_end]
-
-                # Ensure at least ~3s (30 frames) if crossing happened very fast
-                if len(frames_buffer) < 30:
-                    idx_end = len(ring_list)
-                    idx_start = max(0, idx_end - 30)
-                    frames_buffer = [f for _, f in ring_list[idx_start:idx_end]]
-                # Cap at 180 frames (18s @ 10 FPS) to keep file sizes reasonable
-                elif len(frames_buffer) > 180:
-                    frames_buffer = frames_buffer[-180:]
-
+            window = [(ts, f) for ts, f in ring_list if t_start <= ts <= t_end]
+            # Sparse ring sampling can omit the exact frame that supplied the visitor crop.
+            if review_frame is not None and all(ts != t_photo for ts, _ in window):
+                h, w = review_frame.shape[:2]
+                size = (window[0][1].shape[1], window[0][1].shape[0]) if window else (640, int(h * 640 / w))
+                window.append((t_photo, cv2.resize(review_frame, size)))
+                window.sort(key=lambda item: item[0])
+            frames_buffer = [f for _, f in window]
+            if frames_buffer:
                 logger.info(f"[{self.name}] [Video Slicing] Sliced {len(frames_buffer)} frames ({len(frames_buffer)/10.0:.1f}s) covering t_photo={t_photo:.2f} to t_cross={t_cross:.2f} (+2s post-roll).")
 
             out_dir = r"D:\Whatsapp Attendance Tracking\public\uploads\camera_videos"

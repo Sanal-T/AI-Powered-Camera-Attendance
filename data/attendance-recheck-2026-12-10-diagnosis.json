@@ -1,0 +1,626 @@
+[
+  {
+    "id": "cctv_log_40a8833e20e44472b414dfbb9204ffcf",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:23:03",
+    "video": "/uploads/camera_videos/video_1796871187355_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 9,
+      "anchored_frames": 0,
+      "distinct_samples": 0,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": null,
+      "reason": "no distinct anchored face samples"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 18,
+      "anchored_frames": 1,
+      "best_anchor_similarity": 0.646198570728302,
+      "best_anchor_face_width": 31,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.22625206410884857,
+      "crop_size": [
+        107,
+        80
+      ],
+      "distinct_samples": 1,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.17137476801872253,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:05.787Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_d8b39ac9a5a24f7785aff66059d1401e",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:36:38",
+    "video": "/uploads/camera_videos/video_1796872003218_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 6,
+      "anchored_frames": 1,
+      "distinct_samples": 1,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.24830080568790436,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 12,
+      "anchored_frames": 2,
+      "best_anchor_similarity": 0.6592630743980408,
+      "best_anchor_face_width": 43,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.18695670366287231,
+      "crop_size": [
+        119,
+        101
+      ],
+      "distinct_samples": 2,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.24830080568790436,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:05.788Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_fedc1d6316ed4561806e14703937f1cd",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:41:22",
+    "video": "/uploads/camera_videos/video_1796872288151_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 3,
+      "anchored_frames": 0,
+      "distinct_samples": 0,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": null,
+      "reason": "no distinct anchored face samples"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 6,
+      "anchored_frames": 0,
+      "best_anchor_similarity": 0.3082902133464813,
+      "best_anchor_face_width": 33,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.11713697761297226,
+      "crop_size": [
+        109,
+        89
+      ],
+      "distinct_samples": 0,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": null,
+      "reason": "no distinct anchored face samples"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:05.788Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_0678e6c8fdc34478a4db880ac13707fd",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:41:36",
+    "video": "/uploads/camera_videos/video_1796872301155_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 7,
+      "anchored_frames": 4,
+      "distinct_samples": 4,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2888067662715912,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 13,
+      "anchored_frames": 9,
+      "best_anchor_similarity": 0.8669871091842651,
+      "best_anchor_face_width": 54,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.267069011926651,
+      "crop_size": [
+        182,
+        145
+      ],
+      "distinct_samples": 9,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2903152406215668,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:05.788Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_e144df3ec63e41909a868d194dd6848d",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:43:04",
+    "video": "/uploads/camera_videos/video_1796872388066_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 15,
+      "anchored_frames": 5,
+      "distinct_samples": 5,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.35206764936447144,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 30,
+      "anchored_frames": 9,
+      "best_anchor_similarity": 0.8828798532485962,
+      "best_anchor_face_width": 56,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.2998424768447876,
+      "crop_size": [
+        196,
+        141
+      ],
+      "distinct_samples": 9,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.3530811667442322,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:36.550Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_29f6f2ec95c94eb6b098fd6e840dc612",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:43:06",
+    "video": "/uploads/camera_videos/video_1796872393778_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 6,
+      "anchored_frames": 3,
+      "distinct_samples": 3,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.25815361738204956,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 12,
+      "anchored_frames": 6,
+      "best_anchor_similarity": 0.804368257522583,
+      "best_anchor_face_width": 47,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.22948026657104492,
+      "crop_size": [
+        174,
+        117
+      ],
+      "distinct_samples": 6,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2846495509147644,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:36.550Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_e7a217c992b94eaa986fc800e606819a",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:43:08",
+    "video": "/uploads/camera_videos/video_1796872391947_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 14,
+      "anchored_frames": 5,
+      "distinct_samples": 5,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.1882006824016571,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 27,
+      "anchored_frames": 10,
+      "best_anchor_similarity": 0.6875725388526917,
+      "best_anchor_face_width": 49,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.1380079686641693,
+      "crop_size": [
+        175,
+        119
+      ],
+      "distinct_samples": 10,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.1990942507982254,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:36.550Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_4aa5abbc8bae4b2bb072ee6f812d7177",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:44:59",
+    "video": "/uploads/camera_videos/video_1796872504071_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 15,
+      "anchored_frames": 7,
+      "distinct_samples": 7,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.3567042648792267,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 30,
+      "anchored_frames": 13,
+      "best_anchor_similarity": 0.728992223739624,
+      "best_anchor_face_width": 49,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.3989116847515106,
+      "crop_size": [
+        184,
+        131
+      ],
+      "distinct_samples": 13,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.3567042648792267,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:19:36.550Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_f3c070aa2ab64924a38e47198fb30c44",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:45:01",
+    "video": "/uploads/camera_videos/video_1796872506777_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 15,
+      "anchored_frames": 5,
+      "distinct_samples": 5,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.31862136721611023,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 30,
+      "anchored_frames": 9,
+      "best_anchor_similarity": 0.8976352214813232,
+      "best_anchor_face_width": 56,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.2934296429157257,
+      "crop_size": [
+        177,
+        144
+      ],
+      "distinct_samples": 9,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.34444722533226013,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:06.953Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_61a22bc9abf64652b77afa49fbded68e",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:46:58",
+    "video": "/uploads/camera_videos/video_1796872631142_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 15,
+      "anchored_frames": 9,
+      "distinct_samples": 9,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.23806360363960266,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 30,
+      "anchored_frames": 19,
+      "best_anchor_similarity": 0.7869428396224976,
+      "best_anchor_face_width": 39,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.16841907799243927,
+      "crop_size": [
+        135,
+        101
+      ],
+      "distinct_samples": 19,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2624492943286896,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:06.953Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_1f177c6fb6a44f5ea402792ae86bf0bd",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:47:31",
+    "video": "/uploads/camera_videos/video_1796872660783_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 14,
+      "anchored_frames": 0,
+      "distinct_samples": 0,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": null,
+      "reason": "no distinct anchored face samples"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 28,
+      "anchored_frames": 0,
+      "best_anchor_similarity": 0.18349644541740417,
+      "best_anchor_face_width": 22,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.22423122823238373,
+      "crop_size": [
+        200,
+        153
+      ],
+      "distinct_samples": 0,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": null,
+      "reason": "no distinct anchored face samples"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:06.953Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_c535af464c7243669c3a538807f87766",
+    "gate": "Gate 1 Entry",
+    "timeIST": "08:51:13",
+    "video": "/uploads/camera_videos/video_1796872877770_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 15,
+      "anchored_frames": 0,
+      "distinct_samples": 0,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": null,
+      "reason": "no distinct anchored face samples"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 30,
+      "anchored_frames": 1,
+      "best_anchor_similarity": 0.5918381214141846,
+      "best_anchor_face_width": 27,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.22105906903743744,
+      "crop_size": [
+        100,
+        73
+      ],
+      "distinct_samples": 1,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.19831065833568573,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:06.953Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_2e81e904acbe43699cff0ab0350be11e",
+    "gate": "Gate 1 Entry",
+    "timeIST": "08:51:15",
+    "video": "/uploads/camera_videos/video_1796872880555_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 22,
+      "frames_with_faces": 22,
+      "anchored_frames": 1,
+      "distinct_samples": 1,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2582809329032898,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 43,
+      "frames_with_faces": 43,
+      "anchored_frames": 2,
+      "best_anchor_similarity": 0.6421091556549072,
+      "best_anchor_face_width": 29,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.2940845191478729,
+      "crop_size": [
+        113,
+        81
+      ],
+      "distinct_samples": 2,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2582809329032898,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:34.981Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_f157852dee72411d9705663816962359",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:57:00",
+    "video": "/uploads/camera_videos/video_1796873224981_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 15,
+      "anchored_frames": 1,
+      "distinct_samples": 1,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2370682805776596,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 30,
+      "anchored_frames": 3,
+      "best_anchor_similarity": 0.7706161737442017,
+      "best_anchor_face_width": 41,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.2960485816001892,
+      "crop_size": [
+        143,
+        108
+      ],
+      "distinct_samples": 3,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.282397598028183,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:34.981Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_00e917e0fe394bcbb4333556a486bb60",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:57:07",
+    "video": "/uploads/camera_videos/video_1796873237111_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 10,
+      "anchored_frames": 1,
+      "distinct_samples": 1,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.1664334386587143,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 20,
+      "anchored_frames": 2,
+      "best_anchor_similarity": 0.5872595310211182,
+      "best_anchor_face_width": 34,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.24713096022605896,
+      "crop_size": [
+        136,
+        96
+      ],
+      "distinct_samples": 2,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.24507468938827515,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:34.981Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  },
+  {
+    "id": "cctv_log_9ce836c5f12541f987c779503e1f23a6",
+    "gate": "Gate 2 Entry",
+    "timeIST": "08:59:08",
+    "video": "/uploads/camera_videos/video_1796873369781_unknown.mp4",
+    "threshold": 0.4,
+    "previous": {
+      "frames_read": 15,
+      "frames_with_faces": 6,
+      "anchored_frames": 6,
+      "distinct_samples": 6,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.24574731290340424,
+      "reason": "below employee threshold"
+    },
+    "recheck": {
+      "frames_read": 30,
+      "frames_with_faces": 12,
+      "anchored_frames": 11,
+      "best_anchor_similarity": 0.9194130897521973,
+      "best_anchor_face_width": 45,
+      "ambiguous_frames": 0,
+      "anchor_gallery_score": 0.23844078183174133,
+      "crop_size": [
+        149,
+        116
+      ],
+      "distinct_samples": 11,
+      "qualified_frames": 0,
+      "above_threshold": 0,
+      "best_score": 0.2546885013580322,
+      "reason": "below employee threshold"
+    },
+    "match": null,
+    "checkedAt": "2026-12-10T07:20:34.981Z",
+    "stillUnknown": true,
+    "recoveredPunches": []
+  }
+]

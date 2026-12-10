@@ -21,6 +21,7 @@ const http = require('http');
 const socketIo = require('socket.io');
 const XLSX = require('xlsx');
 const database = require('./database');
+const { startAttendanceRecheck } = require('./attendance_recheck');
 const whatsapp = require('./whatsapp');
 const bcrypt = require('bcryptjs');
 
@@ -6918,6 +6919,17 @@ server.listen(PORT, () => {
 
   runAutoCloseoutSweep('Startup Sweep');
   setInterval(() => runAutoCloseoutSweep('10:30 PM Auto-Checkout'), 30 * 1000);
+
+  startAttendanceRecheck({
+    database, resolveEmployeeFromFaceId,
+    onResolved(event, detectionId) {
+      invalidateCache('stats');
+      io.emit('attendance_updated');
+      io.emit('stats_updated');
+      io.emit('camera_event_recorded', event);
+      io.emit('unknown_detection_deleted', detectionId);
+    }
+  });
 
   // ── Python API Watchdog ─────────────────────────────────────────────────────
   // Polls every 15 seconds. If the Python API was offline and just came back,

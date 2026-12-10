@@ -98,7 +98,9 @@ class FaceRecognitionModel:
             # For multi-threaded 6-camera RTSP concurrent inference, CPUExecutionProvider provides
             # rock-solid sub-20ms latency without DirectML Windows device suspension issues.
             preferred_order = ['CUDAExecutionProvider', 'DmlExecutionProvider', 'CPUExecutionProvider']
-            if os.environ.get('ATTENDANCE_DISABLE_DIRECTML') == '1':
+            if os.environ.get('ATTENDANCE_RECHECK_CPU_ONLY') == '1':
+                preferred_order = ['CPUExecutionProvider']
+            elif os.environ.get('ATTENDANCE_DISABLE_DIRECTML') == '1':
                 preferred_order.remove('DmlExecutionProvider')
             providers = [p for p in preferred_order if p in avail_providers]
             if not providers:
