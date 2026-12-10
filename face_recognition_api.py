@@ -446,28 +446,54 @@ def cctv_status():
         return jsonify({'error': str(e)}), 500
 
 
+class CameraSnapshotAccessFilter(logging.Filter):
+    def filter(self, record):
+        # A four-camera dashboard can write 60 successful snapshot requests per second.
+        message = record.getMessage()
+        return not (
+            record.levelno == logging.INFO
+            and '"GET /api/cctv/snapshot/' in message
+            and 'HTTP/1.1" 200 ' in message
+        )
+
+
+logging.getLogger("werkzeug").addFilter(CameraSnapshotAccessFilter())
+
+
+_snapshot_cache = {}
+_snapshot_cache_lock = threading.Lock()
+
+
 @app.route('/api/cctv/stream/<camera_id>', methods=['GET'])
 def cctv_stream(camera_id):
     try:
         import cctv_processor
         show_lines = request.args.get('show_lines', '0') == '1'
         show_tracking = request.args.get('show_tracking', '1') == '1'
-        quality = max(50, min(95, int(request.args.get('quality', 85))))
-        max_w = int(request.args.get('max_width', 1280))
+        quality = max(50, min(90, int(request.args.get('quality', 78))))
+        max_w = int(request.args.get('max_width', 960))
         
         def generate_frames():
+            last_sent_ft = 0.0
+            last_jpeg = None
             while True:
-                frame = None
+                proc = None
                 with cctv_processor.active_cameras_lock:
-                    if camera_id in cctv_processor.active_cameras:
-                        proc = cctv_processor.active_cameras[camera_id]
-                        if proc.running and proc.latest_frame is not None:
-                            frame = proc.latest_frame.copy()
+                    proc = cctv_processor.active_cameras.get(camera_id)
+
+                frame = None
+                cur_ft = 0.0
+                cur_ft, raw_ref = proc.latest_sample if proc and proc.running else (0, None)
+                fresh = raw_ref is not None and time.time() - cur_ft <= 5
+                if fresh:
+                    if cur_ft != last_sent_ft or last_jpeg is None:
+                        if raw_ref is not None:
+                            frame = raw_ref.copy()
                             if show_tracking:
                                 cctv_processor.draw_live_tracking_overlay(frame, proc)
                             if show_lines:
                                 cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
-                
+
                 if frame is not None:
                     sh, sw = frame.shape[:2]
                     if sw > max_w:
@@ -476,9 +502,12 @@ def cctv_stream(camera_id):
                         stream_frame = frame
                     ret, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
                     if ret:
+                        last_sent_ft = cur_ft
+                        last_jpeg = jpeg.tobytes()
                         yield (b'--frame\r\n'
-                               b'Content-Type: image/jpeg\r\n\r\n' + jpeg.tobytes() + b'\r\n')
-                else:
+                               b'Content-Type: image/jpeg\r\n\r\n' + last_jpeg + b'\r\n')
+                elif not fresh:
+                    last_jpeg = None
                     placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
                     cv2.putText(placeholder, "Connecting to camera...", (150, 180), 
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (128, 128, 128), 2)
@@ -486,8 +515,9 @@ def cctv_stream(camera_id):
                     if ret:
                         yield (b'--frame\r\n'
                                b'Content-Type: image/jpeg\r\n\r\n' + jpeg.tobytes() + b'\r\n')
+                    time.sleep(0.9)
                 
-                time.sleep(0.04)  # ~25 FPS
+                time.sleep(0.066)  # ~15 FPS stream reduces JPEG encoding load by 40%
 
         return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
     except Exception as e:
@@ -501,18 +531,25 @@ def cctv_snapshot(camera_id):
         import cctv_processor
         show_lines = request.args.get('show_lines', '0') == '1'
         show_tracking = request.args.get('show_tracking', '1') == '1'
-        quality = max(50, min(95, int(request.args.get('quality', 85))))
-        max_w = int(request.args.get('max_width', 1280))
-        frame = None
+        quality = max(50, min(90, int(request.args.get('quality', 75))))
+        max_w = int(request.args.get('max_width', 640))
+
+        cache_key = (camera_id, show_lines, show_tracking, quality, max_w)
         with cctv_processor.active_cameras_lock:
-            if camera_id in cctv_processor.active_cameras:
-                proc = cctv_processor.active_cameras[camera_id]
-                if proc.running and proc.latest_frame is not None:
-                    frame = proc.latest_frame.copy()
-                    if show_tracking:
-                        cctv_processor.draw_live_tracking_overlay(frame, proc)
-                    if show_lines:
-                        cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
+            proc = cctv_processor.active_cameras.get(camera_id)
+
+        frame = None
+        frame_time, raw_ref = proc.latest_sample if proc and proc.running else (0, None)
+        if raw_ref is not None and time.time() - frame_time <= 5:
+            with _snapshot_cache_lock:
+                cached = _snapshot_cache.get(cache_key)
+                if cached and cached[0] == frame_time:
+                    return Response(cached[1], mimetype='image/jpeg')
+            frame = raw_ref.copy()
+            if show_tracking:
+                cctv_processor.draw_live_tracking_overlay(frame, proc)
+            if show_lines:
+                cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
         
         if frame is not None:
             sh, sw = frame.shape[:2]
@@ -522,7 +559,10 @@ def cctv_snapshot(camera_id):
                 snap_frame = frame
             ret, jpeg = cv2.imencode('.jpg', snap_frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
             if ret:
-                return Response(jpeg.tobytes(), mimetype='image/jpeg')
+                jpeg_bytes = jpeg.tobytes()
+                with _snapshot_cache_lock:
+                    _snapshot_cache[cache_key] = (frame_time, jpeg_bytes)
+                return Response(jpeg_bytes, mimetype='image/jpeg')
         
         placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
         cv2.putText(placeholder, "Connecting to camera...", (150, 180), 
@@ -571,6 +611,29 @@ def cctv_debug_tracks():
         return jsonify({"error": str(e)}), 500
 
 
+def _watch_attendance_pipeline():
+    """Let the supervisor reload a stalled shared inference pipeline."""
+    from cctv_processor import get_cctv_status
+
+    stalled_since = None
+    while True:
+        time.sleep(5)
+        now = time.time()
+        capturing = [
+            cam for cam in get_cctv_status().values()
+            if cam['running'] and now - cam['last_frame_time'] < 5
+        ]
+        # Isolated source outages already have their own reconnect loop.
+        if not capturing or any(now - cam['last_tracking_time'] < 10 for cam in capturing):
+            stalled_since = None
+            continue
+        if stalled_since is None:
+            stalled_since = time.monotonic()
+        elif time.monotonic() - stalled_since >= 45:
+            logger.error("Capture is live but tracking stalled for all live cameras. Restarting camera service.")
+            os._exit(1)
+
+
 @app.route('/api/admin/restart', methods=['POST', 'GET'])
 def admin_restart():
     """Cleanly exit this process so run_face_api.bat supervisor restarts it immediately."""
@@ -599,6 +662,7 @@ if __name__ == '__main__':
     parser.add_argument('--force', action='store_true', help='Force retrain all employees')
     parser.add_argument('--save', type=str, default=EMBEDDINGS_FILE, help='Save embeddings to this file after training')
     parser.add_argument('--serve', action='store_true', help='Start the Flask server after initialization')
+    parser.add_argument('--supervised', action='store_true', help='Recover from a stalled pipeline via an external supervisor')
     args = parser.parse_args()
 
     logger.info("Initializing Face Recognition Service...")
@@ -639,6 +703,8 @@ if __name__ == '__main__':
     logger.info("Starting Flask API server on http://localhost:5000")
     # Auto-restore cameras that were running before any restart
     _restore_cameras()
+    if args.supervised:
+        threading.Thread(target=_watch_attendance_pipeline, daemon=True).start()
     app.run(
         host='0.0.0.0',
         port=5000,

@@ -322,6 +322,8 @@ _CAMERA_PUNCH_BOXES = {
         "track_flag": "in_entry_box",
         "require_real_face": True,
         "feet_line_cross": True,
+        "use_recent_approach": True,
+        "occluded_entry_fallback": True,
         "corridor_x_range": (0.22, 0.70),
         "start_x_range": (0.28, 0.72),
         "max_start_y_frac": 0.895,
@@ -497,6 +499,23 @@ def _evaluate_directional_line_cross(cfg, w, h, curr_leg, body_bbox=None, track=
                 ):
                     dir_ok = True
                     crossed = True
+
+    # The face-based feet estimate can already be past the line at registration.
+    # For Gate 2, independently confirm forward motion when the person's actual
+    # YOLO body reaches the near edge and their chest advances through the doorway.
+    if (cfg.get("occluded_entry_fallback") and track.get("current_pose_body")
+            and track.get("frames_active", 0) >= 3 and body_bbox is not None
+            and body_bbox[3] >= h * 0.96):
+        cx, cy = _resolve_track_chest(curr_leg, body_bbox=body_bbox, track=track)
+        csx = float(track.get("chest_x_start", cx))
+        csy = float(track.get("chest_y_start", cy))
+        chest_drop = cy - csy
+        chest_cos, _ = _arrow_alignment(cfg["arrow_norm"], w, h, cx - csx, chest_drop)
+        if (w * smin_x <= csx <= w * smax_x and w * xmin_c <= cx <= w * xmax_c
+                and csy <= h * 0.62 and cy >= h * 0.68
+                and chest_drop >= h * 0.14 and chest_cos >= min_arrow_cos):
+            track[cfg["track_flag"]] = True
+            return True, cfg
 
     if py < float(track.get("track_max_leg_y", py)) - h * 0.04 and not cfg.get("chest_line_cross"):
         return False, cfg
@@ -872,8 +891,12 @@ class CCTVStreamProcessor(threading.Thread):
         self._canonical_emp_lock = threading.Lock()
         
         self.running = False
-        self.latest_frame = None
-        self.latest_frame_time = 0
+        self.latest_sample = (0.0, None)
+        self.captured_frames = 0
+        self.inferred_frames = 0
+        self.tracked_frames = 0
+        self.dropped_batches = 0
+        self.last_tracking_result = (0.0, 0.0)
         self.grab_thread = None
 
         # ── Producer-consumer inference pipeline ───────────────────────────────
@@ -883,14 +906,14 @@ class CCTVStreamProcessor(threading.Thread):
         self._inference_thread = None
 
         # Shared frame ring-buffer: avoids copying the full frame into every track.
-        # Size=64 covers ~4 seconds at 15 FPS; supports 5 simultaneous tracks safely.
+        # Size=32 covers ~3-4 seconds; supports simultaneous tracks with half the RAM.
         self._frame_ring = []          # list of np.ndarray (no copy on insert)
         self._frame_ring_idx = 0       # next write position
-        self._frame_ring_size = 64
+        self._frame_ring_size = 32
         self._frame_ring_lock = threading.Lock()
 
-        # Rolling continuous video buffer for smooth 4-6 second MP4 clips (60-70 frames @ 10 FPS = 6-7s window)
-        self.video_ring = deque(maxlen=300)  # ~30 seconds at 10 FPS for dynamic action capture
+        # Rolling continuous video buffer for 4-6 second MP4 clips (90 frames @ 10 FPS = 9s window)
+        self.video_ring = deque(maxlen=90)
         self.video_ring_lock = threading.Lock()
         self._last_video_frame_time = 0.0
 
@@ -962,28 +985,26 @@ class CCTVStreamProcessor(threading.Thread):
         if isinstance(self.source, int):
             c = cv2.VideoCapture(self.source)
         else:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "tls_verify;0;stimeout;5000000;rtsp_transport;tcp;fflags;nobuffer;max_delay;500000"
-            c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
-            c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+            params = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                      cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
+            if hasattr(cv2, "CAP_PROP_N_THREADS"):
+                params.extend([cv2.CAP_PROP_N_THREADS, 2])
+            c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, params)
         return c
 
     def run(self):
         self.running = True
-        logger.info(f"[{self.name}] Starting multi-person stream capture on: {self.source}")
+        logger.info(f"[{self.name}] Starting multi-person stream capture")
         
-        cap = self._open_source()
-        if not cap.isOpened():
-            logger.warning(f"[{self.name}] Initial connection to {self.source} pending. Entering persistent retry grab loop...")
-
-        # ── Frame-grab thread ─────────────────────────────────────────────────
+        # Only the grab thread opens, reads and releases the native decoder.
         def grab_loop():
-            nonlocal cap
+            cap = None
             last_frame_time = time.time()
             while self.running:
                 try:
                     # Persistent connect/reconnect if camera is offline or not opened
                     if cap is None or not cap.isOpened():
-                        time.sleep(2.0)
                         if not self.running:
                             break
                         if cap is not None:
@@ -993,7 +1014,7 @@ class CCTVStreamProcessor(threading.Thread):
                                 pass
                         cap = self._open_source()
                         if cap.isOpened():
-                            logger.info(f"[{self.name}] Connected to video source: {self.source}")
+                            logger.info(f"[{self.name}] Connected to video source")
                             last_frame_time = time.time()
                         else:
                             time.sleep(3.0)
@@ -1003,13 +1024,13 @@ class CCTVStreamProcessor(threading.Thread):
                     ret, frame = cap.read()
                     if ret and frame is not None:
                         now_v = time.time()
-                        self.latest_frame = frame
-                        self.latest_frame_time = now_v
+                        self.latest_sample = (now_v, frame)
+                        self.captured_frames += 1
                         last_frame_time = now_v
 
-                        # Store in rolling video ring: at 10 FPS when tracks exist, 1 FPS when idle
+                        # Store in rolling video ring: at 10 FPS when tracks exist, 0.5 FPS when idle
                         need_record = (len(self.tracks) > 0)
-                        min_rec_interval = 0.10 if need_record else 1.0
+                        min_rec_interval = 0.10 if need_record else 2.0
                         if now_v - self._last_video_frame_time >= min_rec_interval:
                             self._last_video_frame_time = now_v
                             h_orig, w_orig = frame.shape[:2]
@@ -1018,7 +1039,7 @@ class CCTVStreamProcessor(threading.Thread):
                             v_frame = cv2.resize(frame, (v_w, v_h), interpolation=cv2.INTER_LINEAR)
                             with self.video_ring_lock:
                                 self.video_ring.append((now_v, v_frame))
-                        time.sleep(0.01)
+                        # Drain RTSP packets at camera rate without artificial sleep buildup
                     else:
                         if time.time() - last_frame_time > 5.0:
                             logger.warning(f"[{self.name}] RTSP stream inactive for 5s. Reconnecting...")
@@ -1027,13 +1048,17 @@ class CCTVStreamProcessor(threading.Thread):
                             except Exception:
                                 pass
                             time.sleep(1.0)
-                            cap = self._open_source()
-                            last_frame_time = time.time()
+                            cap = None
                         else:
                             time.sleep(0.02)
                 except Exception as e:
                     logger.error(f"[{self.name}] Error in grab loop: {e}")
+                    if cap is not None:
+                        cap.release()
+                        cap = None
                     time.sleep(1.0)
+            if cap is not None:
+                cap.release()
 
         self.grab_thread = threading.Thread(target=grab_loop, daemon=True)
         self.grab_thread.start()
@@ -1072,26 +1097,22 @@ class CCTVStreamProcessor(threading.Thread):
                         except Exception as reload_err:
                             logger.error(f"[{self.name}] Failed to reload embeddings: {reload_err}")
 
-                    frame = self.latest_frame
-                    frame_time = getattr(self, "latest_frame_time", time.time())
-                    if frame is None or (time.time() - self.latest_frame_time > 5.0):
-                        time.sleep(0.05)
-                        continue
-
-                    # Prevent re-inferencing on the exact same grabbed frame
-                    if frame_time == getattr(self, "_last_proc_frame_time", 0.0):
-                        time.sleep(0.02)
-                        continue
-                    self._last_proc_frame_time = frame_time
-
-                    # Strict FPS pacing: 10 FPS with active tracks/people (100ms), 3.5 FPS when empty (280ms)
-                    min_interval = 0.10 if (len(self.tracks) > 0 or getattr(self, '_had_active_pose', False)) else 0.28
+                    # Strict FPS pacing: ~8 FPS with active tracks/people (125ms), ~3 FPS when empty (330ms)
+                    min_interval = 0.125 if (len(self.tracks) > 0 or getattr(self, '_had_active_pose', False)) else 0.33
                     now_t = time.time()
                     elapsed = now_t - getattr(self, "_last_infer_t", 0.0)
                     if elapsed < min_interval:
                         time.sleep(min_interval - elapsed)
                     else:
-                        time.sleep(0.01)  # Always yield CPU time-slice to OS
+                        time.sleep(0.005)  # Yield CPU time-slice to OS
+                    frame_time, frame = self.latest_sample
+                    if frame is None or time.time() - frame_time > 5 or not self.running:
+                        time.sleep(0.05)
+                        continue
+                    if frame_time == getattr(self, "_last_proc_frame_time", 0.0):
+                        time.sleep(0.02)
+                        continue
+                    self._last_proc_frame_time = frame_time
                     self._last_infer_t = time.time()
 
                     # Store frame in shared ring buffer (no copy — ring holds references)
@@ -1106,7 +1127,7 @@ class CCTVStreamProcessor(threading.Thread):
 
                     # Ultra-fast YOLO11n-pose DirectML GPU engine (~6.5ms on RTX 5060)
                     h, w = frame.shape[:2]
-                    raw_poses = self.model.detect_poses(frame, conf=0.28, imgsz=480)
+                    raw_poses = self.model.detect_poses(frame, conf=0.45, imgsz=480)
                     
                     # Filter out poses that are entirely within ignore_roi (e.g. receptionist desk)
                     active_poses = []
@@ -1123,13 +1144,13 @@ class CCTVStreamProcessor(threading.Thread):
                             active_poses.append(p)
                     self._had_active_pose = (len(active_poses) > 0)
 
-                    # DirectML GPU Face Detection (~8.8ms on RTX 5060)
-                    # Triggered whenever non-ignored active people/tracks are in view, plus periodic sweep if YOLO missed a frame
+                    # DirectML GPU Face Detection
+                    # Triggered when active people/tracks are in view, plus low-rate idle safety sweep (~5s)
                     frame_counter += 1
                     raw_faces = []
                     proc_frame = frame
                     scale_x, scale_y = 1.0, 1.0
-                    if len(active_poses) > 0 or len(self.tracks) > 0 or (frame_counter % 4 == 0):
+                    if len(active_poses) > 0 or len(self.tracks) > 0 or (frame_counter % 15 == 0):
                         raw_faces, proc_frame = self.model.detect_faces(frame)
                         proc_h, proc_w = proc_frame.shape[:2]
                         scale_x = w / proc_w
@@ -1226,6 +1247,7 @@ class CCTVStreamProcessor(threading.Thread):
                                 "head_point": hp,
                                 "chest_point": p.get("chest_point"),
                                 "feet_point": fp,
+                                "pose_body": True,
                                 "knees_y": p.get("knees_y"),
                                 "ankles_y": p.get("ankles_y"),
                                 "body_bbox": pb,
@@ -1256,12 +1278,18 @@ class CCTVStreamProcessor(threading.Thread):
                         ]
                         self.latest_raw_detections_time = time.time()
 
+                    self.inferred_frames += 1
+
                     # Push to queue (non-blocking: drop if tracker hasn't consumed yet)
                     try:
                         self._detection_queue.put_nowait((detections, ring_ref_idx, frame, frame_time))
                     except queue.Full:
-                        pass  # Tracker is behind; drop this batch — next frame will be fresher
-                    time.sleep(0.02)
+                        try:
+                            self._detection_queue.get_nowait()
+                            self.dropped_batches += 1
+                        except queue.Empty:
+                            pass
+                        self._detection_queue.put_nowait((detections, ring_ref_idx, frame, frame_time))
 
                 except Exception as e:
                     logger.error(f"[{self.name}] Error in inference loop: {e}")
@@ -1280,7 +1308,7 @@ class CCTVStreamProcessor(threading.Thread):
                     detections, ring_ref_idx, frame, frame_time = self._detection_queue.get(timeout=0.4)
                 except queue.Empty:
                     # Periodically expire stale tracks even during idle periods (prevents dead track lingering)
-                    self.expire_stale_tracks(time.time(), self.latest_frame)
+                    self.expire_stale_tracks(time.time(), self.latest_sample[1])
                     continue
 
                 correlation_mode = self.check_correlation_mode()
@@ -1289,6 +1317,8 @@ class CCTVStreamProcessor(threading.Thread):
                     self.detect_door_state(frame)
 
                 self.update_tracker(detections, frame, frame_time)
+                self.tracked_frames += 1
+                self.last_tracking_result = (time.time(), frame_time)
 
                 if correlation_mode:
                     self.detect_motion_and_track(frame, time.time())
@@ -1299,7 +1329,6 @@ class CCTVStreamProcessor(threading.Thread):
 
         logger.info(f"[{self.name}] Stopping stream capture")
         self.running = False
-        cap.release()
 
     def detect_door_state(self, frame):
         """Estimate door state based on image diffs in the central ROI area"""
@@ -1345,7 +1374,7 @@ class CCTVStreamProcessor(threading.Thread):
         """Clean up or confirm tracks that have disappeared beyond threshold.
         Called on both active frames and during detection timeouts to prevent dead tracks from lingering.
         """
-        frame_to_use = frame if frame is not None else getattr(self, "latest_frame", None)
+        frame_to_use = frame if frame is not None else self.latest_sample[1]
         for tid in list(self.tracks.keys()):
             if tid not in self.tracks:
                 continue
@@ -1393,7 +1422,16 @@ class CCTVStreamProcessor(threading.Thread):
                 if rx1 <= cx_s <= rx2 and ry1 <= cy_s <= ry2:
                     return None
 
+        det_score = float(getattr(face_obj, "det_score", 1.0)) if face_obj is not None else 0.0
+        fw_s = max(1, x2_s - x1_s)
+        fh_s = max(1, y2_s - y1_s)
+        f_ratio = fw_s / float(fh_s)
+
         if matched_pose is not None:
+            # Guard against mirror/headlight false positives on borderline YOLO poses
+            min_face_det = 0.50 if matched_pose.get("score", 0.0) < 0.55 else 0.42
+            if face_obj is not None and (det_score < min_face_det or f_ratio < 0.55 or f_ratio > 1.35):
+                return None
             head_point = matched_pose["head_point"]
             chest_point = matched_pose.get("chest_point")
             feet_point = matched_pose["feet_point"]
@@ -1402,10 +1440,6 @@ class CCTVStreamProcessor(threading.Thread):
             body_bbox = matched_pose["body_bbox"]
         else:
             # Reject weak/non-face reflections (e.g. windshields) when no YOLO person body supports the detection
-            det_score = float(getattr(face_obj, "det_score", 1.0)) if face_obj is not None else 0.0
-            fw_s = max(1, x2_s - x1_s)
-            fh_s = max(1, y2_s - y1_s)
-            f_ratio = fw_s / float(fh_s)
             if det_score < 0.50 or f_ratio < 0.55 or f_ratio > 1.35:
                 return None
             # Anthropometric estimation from this person's own head prevents stealing another person's legs
@@ -1434,6 +1468,7 @@ class CCTVStreamProcessor(threading.Thread):
             "head_point": head_point,
             "chest_point": chest_point,
             "feet_point": feet_point,
+            "pose_body": matched_pose is not None,
             "knees_y": knees_y,
             "ankles_y": ankles_y,
             "body_bbox": body_bbox,
@@ -1621,6 +1656,7 @@ class CCTVStreamProcessor(threading.Thread):
             self._deduplicate_active_track_identities(now)
             return
 
+        prefer_head_position = self.name.lower() == "gate 2 entry"
         track_ids = list(self.tracks.keys())
         track_centroids = [self.tracks[tid]["centroids"][-1] for tid in track_ids]
 
@@ -1675,7 +1711,11 @@ class CCTVStreamProcessor(threading.Thread):
                             area_t = max(1, (tb[2] - tb[0]) * (tb[3] - tb[1]))
                             union = area_d + area_t - inter
                             iou = inter / union if union > 0 else 0.0
-                            dist = max(0.0, dist - (iou * 180.0))
+                            if prefer_head_position:
+                                # Overlapping bodies must not zero out the cost of a different head.
+                                dist *= 1.0 - iou * 0.25
+                            else:
+                                dist = max(0.0, dist - (iou * 180.0))
                         if track_canon and det_canon and track_canon == det_canon:
                             dist = max(0.0, dist - 90.0)
                         cost_matrix[d_idx, t_idx] = dist
@@ -1797,6 +1837,7 @@ class CCTVStreamProcessor(threading.Thread):
             "leg_centroids": [curr_leg],
             "current_head": curr_head,
             "current_chest": curr_chest,
+            "current_pose_body": det.get("pose_body", False),
             "current_leg": curr_leg,
             "chest_x_start": curr_chest[0],
             "chest_y_start": curr_chest[1],
@@ -1832,7 +1873,7 @@ class CCTVStreamProcessor(threading.Thread):
             "best_frame": frame.copy() if frame is not None else None,
             "best_ring_ref": ring_ref,
             "best_bbox": det["bbox"],
-            "review_face": (frame, det["bbox"], area) if face_obj is not None and det["liveness"] else None,
+            "review_face": (frame.copy(), det["bbox"], area, det.get("body_bbox")) if face_obj is not None and det["liveness"] and frame is not None else None,
             "best_body_bbox": det.get("body_bbox"),
             "best_recognized_frame": frame.copy() if (best_match and best_score >= self.threshold and frame is not None) else None,
             "best_recognized_bbox": det["bbox"] if (best_match and best_score >= self.threshold) else None,
@@ -2116,6 +2157,7 @@ class CCTVStreamProcessor(threading.Thread):
 
         track["current_head"] = curr_head
         track["current_chest"] = curr_chest
+        track["current_pose_body"] = det.get("pose_body", False)
         track["current_leg"] = curr_leg
         track["track_min_leg_y"] = min(track.get("track_min_leg_y", curr_leg[1]), curr_leg[1])
         track["track_max_leg_y"] = max(track.get("track_max_leg_y", curr_leg[1]), curr_leg[1])
@@ -2165,6 +2207,7 @@ class CCTVStreamProcessor(threading.Thread):
                 track["chest_y_start"] = curr_chest[1]
                 track["x_start_original"] = curr_centroid[0]
                 track["y_start_original"] = curr_centroid[1]
+                track["leg_centroids"] = [curr_leg]
                 track["track_min_leg_y"] = curr_leg[1]
                 track["track_max_leg_y"] = curr_leg[1]
 
@@ -2186,31 +2229,32 @@ class CCTVStreamProcessor(threading.Thread):
                 if area > track.get("best_area", 0):
                     is_better = True
                     
-        if is_better:
+        face_obj = det.get("face_obj")
+        if is_better and (face_obj is not None or track.get("review_face") is None):
             track["best_area"] = area
             track["best_frame"] = frame  # keep reference; copy only at confirm time
             track["best_ring_ref"] = det.get("ring_idx")
             track["best_bbox"] = det["bbox"]
+            track["best_body_bbox"] = det.get("body_bbox")
 
         # Run selective recognition on the active track
         best_match = None
         best_score = 0.0
-        face_obj = det.get("face_obj")
         review_face = track.get("review_face")
         if (face_obj is not None and det["liveness"] and frame is not None
                 and (review_face is None or area > review_face[2])):
-            track["review_face"] = (frame, det["bbox"], area)
+            track["review_face"] = (frame.copy(), det["bbox"], area, det.get("body_bbox"))
         
         if face_obj is not None:
             track["rec_attempts"] = track.get("rec_attempts", 0)
+            track["total_rec_attempts"] = track.get("total_rec_attempts", 0)
             votes_count = sum(track.get("face_matches", {}).values())
             
             w_box = x2 - x1
             h_box = y2 - y1
             
             # Keep running recognition as target approaches to capture a clearer, closer face view.
-            # Avoid burning all attempts on tiny distant faces (<28px), and always allow re-recognition
-            # for unidentified tracks when the face grows substantially closer/larger.
+            # Avoid burning all attempts on tiny distant faces (<28px) or stagnant tracks.
             curr_best_conf = track.get("best_confidence", 0.0)
             best_area = track.get("best_face_area", 0)
             best_attempted_area = track.get("best_attempted_area", 0)
@@ -2220,12 +2264,16 @@ class CCTVStreamProcessor(threading.Thread):
             is_closer_unidentified = is_unidentified and (curr_area >= best_attempted_area * 1.35) and not is_small_face
             is_clearer_view = (curr_area >= best_area * 1.15) or (curr_best_conf < 0.50)
 
-            within_cap = (track.get("rec_attempts", 0) < 25) or (is_closer_unidentified and track.get("rec_attempts", 0) < 50)
-            small_face_ok = (not is_small_face) or (track.get("rec_attempts", 0) < 8) or (track["frames_active"] % 3 == 0)
-            should_recognize = (within_cap and small_face_ok and w_box >= 22 and h_box >= 22 and (is_unidentified or is_clearer_view))
+            within_cap = (track["total_rec_attempts"] < 45) and (
+                (track["rec_attempts"] < 20) or (is_closer_unidentified and track["rec_attempts"] < 35)
+            )
+            small_face_ok = (not is_small_face) or (track["rec_attempts"] < 6) or (track["frames_active"] % 3 == 0)
+            stagnant_throttle = (not is_unidentified) or (track["rec_attempts"] < 10) or is_closer_unidentified or (track["frames_active"] % 4 == 0)
+            should_recognize = (within_cap and small_face_ok and stagnant_throttle and w_box >= 22 and h_box >= 22 and (is_unidentified or is_clearer_view))
             
             if should_recognize:
                 track["rec_attempts"] += 1
+                track["total_rec_attempts"] += 1
                 track["best_attempted_area"] = max(best_attempted_area, curr_area)
                 logger.info(f"[{self.name}] [Update Track] Track {tid} (frame {track['frames_active']}): Running recognition. bbox size: {w_box}x{h_box}")
                 best_match, best_score = self._recognize_detection(det)
@@ -2394,7 +2442,7 @@ class CCTVStreamProcessor(threading.Thread):
                     elif cfg.get("feet_line_cross"):
                         crossing_point = (int(curr_leg_x), int(curr_leg_y))
                         logger.info(
-                            f"[{self.name}] [{cfg['event'].title()} Line] Feet crossed entry line in green direction "
+                            f"[{self.name}] [{cfg['event'].title()} Line] Directional crossing verified "
                             f"at {crossing_point} (frame={track['in_box_frames']}). Triggering {cfg['event']} punch."
                         )
                     else:
@@ -2443,12 +2491,13 @@ class CCTVStreamProcessor(threading.Thread):
                     track["crossing_point"] = crossing_point
                     track["crossing_direction"] = crossing_dir
                     logger.info(f"[{self.name}] [Path Track] Verified crossing at {crossing_point} for track {tid} with direction: {crossing_dir}")
-                    # Update best frame/bbox if no recognized frame was captured yet
-                    if frame is not None and track.get("best_recognized_frame") is None:
+                    # Update best frame/bbox if no recognized or real-face frame was captured yet
+                    if frame is not None and track.get("best_recognized_frame") is None and (det.get("face_obj") is not None or track.get("review_face") is None):
                         track["best_area"] = area
                         track["best_frame"] = frame
                         track["best_ring_ref"] = det.get("ring_idx")
                         track["best_bbox"] = det["bbox"]
+                        track["best_body_bbox"] = det.get("body_bbox")
                         track["best_frame_time"] = now
 
         # Run fallback trajectory analysis if standard checks did not trigger
@@ -2614,10 +2663,14 @@ class CCTVStreamProcessor(threading.Thread):
         h, w = audit_frame.shape[:2]
 
         target_face_bbox = track.get("best_recognized_bbox")
+        if is_unknown and review_face is not None:
+            target_face_bbox = review_face[1]
         if target_face_bbox is None:
             target_face_bbox = track.get("best_bbox", bbox)
 
         target_body_bbox = track.get("best_recognized_body_bbox")
+        if is_unknown and review_face is not None and len(review_face) > 3:
+            target_body_bbox = review_face[3]
         if target_body_bbox is None:
             target_body_bbox = track.get("best_body_bbox")
         if target_body_bbox is None and track.get("body_bboxes"):
@@ -2975,10 +3028,20 @@ def get_cctv_status():
     with active_cameras_lock:
         status = {}
         for cam_id, proc in active_cameras.items():
+            tracking_time, tracked_frame_time = proc.last_tracking_result
             status[cam_id] = {
                 'camera_id': cam_id,
                 'name': proc.name,
                 'source': proc.source,
                 'running': proc.running and proc.is_alive()
+                and (proc.grab_thread is None or proc.grab_thread.is_alive())
+                and (proc._inference_thread is None or proc._inference_thread.is_alive()),
+                'last_frame_time': proc.latest_sample[0],
+                'last_tracking_time': tracking_time,
+                'last_tracked_frame_time': tracked_frame_time,
+                'captured_frames': proc.captured_frames,
+                'inferred_frames': proc.inferred_frames,
+                'tracked_frames': proc.tracked_frames,
+                'dropped_batches': proc.dropped_batches
             }
         return status

@@ -289,10 +289,42 @@ class Database {
       if (fs.existsSync(archivePath)) {
         try { existing = JSON.parse(fs.readFileSync(archivePath, 'utf8')); } catch (e) {}
       }
-      existing = existing.concat(events);
+      if (!Array.isArray(existing)) existing = [];
+      const existingIds = new Set(existing.map(e => e && e.id).filter(Boolean));
+      const newEvents = [];
+      for (const ev of events) {
+        if (!ev) continue;
+        if (ev.id && existingIds.has(ev.id)) continue;
+        if (ev.id) existingIds.add(ev.id);
+        const { imageBase64, ...rest } = ev;
+        newEvents.push(rest);
+      }
+      if (newEvents.length === 0) return;
+      existing = existing.concat(newEvents);
       fs.writeFileSync(archivePath, JSON.stringify(existing), 'utf8');
     } catch (e) {
       console.warn('[Database] Failed to archive camera events:', e.message);
+    }
+  }
+
+  getArchivedCameraEvents({ employeeId, date } = {}) {
+    try {
+      const archivePath = path.join(BACKUPS_DIR, 'archives', 'cameraEvents_archive.json');
+      if (!fs.existsSync(archivePath)) return [];
+      const parsed = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(e => {
+        if (!e) return false;
+        if (employeeId && e.employeeId !== employeeId) return false;
+        if (date) {
+          const evDate = e.date || (e.timestamp ? getLocalDateString(e.timestamp) : '');
+          if (evDate !== date) return false;
+        }
+        return true;
+      });
+    } catch (e) {
+      console.warn('[Database] Failed to read archived camera events:', e.message);
+      return [];
     }
   }
 
@@ -761,7 +793,7 @@ class Database {
         const checkOut = new Date(checkOutTime);
         
         if (checkInTime && checkOutTime && !isNaN(checkIn.getTime()) && !isNaN(checkOut.getTime()) && checkIn.getTime() > 86400000 && checkOut.getTime() > 86400000) {
-          // For 11:59 PM auto-checkouts, cap shift math at scheduled shiftEnd when check-in occurred before shiftEnd
+          // For 10:30 PM auto-checkouts, cap shift math at scheduled shiftEnd when check-in occurred before shiftEnd
           let effectiveCheckOut = checkOut;
           if (record && record.autoCheckedOut && shiftEnd && shiftEnd.includes(':')) {
             try {
@@ -947,6 +979,47 @@ class Database {
     return db.cameraEvents;
   }
 
+  pruneCameraEventsToRecentDays(days = 3, existingDb = null) {
+    const db = existingDb || this.read();
+    if (!Array.isArray(db.cameraEvents) || db.cameraEvents.length === 0) {
+      return { kept: 0, archived: 0 };
+    }
+
+    const retainDays = Math.max(1, Number(days) || 3);
+    const cutoff = new Date();
+    cutoff.setHours(0, 0, 0, 0);
+    cutoff.setDate(cutoff.getDate() - (retainDays - 1));
+    const cutoffStr = getLocalDateString(cutoff);
+
+    const getEvDate = (ev) => ev.date || (ev.timestamp ? getLocalDateString(ev.timestamp) : '');
+    const distinctDates = Array.from(
+      new Set(db.cameraEvents.map(ev => (ev ? getEvDate(ev) : '')).filter(Boolean))
+    ).sort((a, b) => b.localeCompare(a));
+    const keptActiveDates = new Set(distinctDates.slice(0, retainDays));
+
+    const toKeep = [];
+    const toArchive = [];
+    for (const ev of db.cameraEvents) {
+      if (!ev) continue;
+      const evDate = getEvDate(ev);
+      if (!evDate || evDate >= cutoffStr || keptActiveDates.has(evDate)) {
+        toKeep.push(ev);
+      } else {
+        toArchive.push(ev);
+      }
+    }
+
+    if (toArchive.length > 0) {
+      this.archiveHistoricalCameraEvents(toArchive);
+      db.cameraEvents = toKeep;
+      if (!existingDb) {
+        this.writeAtomic(db);
+      }
+    }
+
+    return { kept: db.cameraEvents.length, archived: toArchive.length, cutoffStr };
+  }
+
   saveCameraEvent(event) {
     const db = this.read();
     if (!db.cameraEvents) db.cameraEvents = [];
@@ -957,7 +1030,7 @@ class Database {
     event.eventType = event.eventType || 'entry';
     event.siteName = event.siteName || 'Office';
     event.timestamp = event.timestamp || new Date().toISOString();
-    event.date = event.date || event.timestamp.split('T')[0];
+    event.date = event.date || getLocalDateString(event.timestamp);
     event.status = event.status || 'recorded';
     event.createdAt = event.createdAt || new Date().toISOString();
 
@@ -986,13 +1059,9 @@ class Database {
       db.cameraEvents[existingIndex] = { ...db.cameraEvents[existingIndex], ...event };
     } else {
       db.cameraEvents.push(event);
-      if (db.cameraEvents.length > 2500) {
-        const toArchive = db.cameraEvents.slice(0, db.cameraEvents.length - 2000);
-        this.archiveHistoricalCameraEvents(toArchive);
-        db.cameraEvents = db.cameraEvents.slice(-2000);
-      }
     }
 
+    this.pruneCameraEventsToRecentDays(3, db);
     this.writeAtomic(db);
     return event;
   }
@@ -1222,7 +1291,7 @@ class Database {
       }
     }
     
-    // Preserve chronological punches (including explicit 'Auto' 11:59 PM checkouts)
+    // Preserve chronological punches (including explicit 'Auto' 10:30 PM checkouts)
     // Sort punches chronologically
     record.punches.sort((a, b) => new Date(a.time) - new Date(b.time));
   }
@@ -2025,7 +2094,7 @@ class Database {
     }
   }
 
-  // Auto-close active check-ins at 11:59 PM local time and catch up any missed previous days
+  // Auto-close active check-ins at 10:30 PM local time and catch up any missed previous days
   autoCloseOutstandingShifts(options = {}) {
     const db = this.read();
     const todayStr = getLocalDateString();
@@ -2055,8 +2124,8 @@ class Database {
       const employee = (db.employees || []).find(e => e.id === log.employeeId);
       if (!employee) return;
 
-      // Record auto-checkout at 11:59 PM local time on that record's date
-      const eodLocal = new Date(`${log.date}T23:59:00`);
+      // Record auto-checkout at 10:30 PM local time on that record's date
+      const eodLocal = new Date(`${log.date}T22:30:00`);
       let checkoutMs = !isNaN(eodLocal.getTime()) ? eodLocal.getTime() : Date.now();
       if (log.checkIn) {
         const checkInMs = new Date(log.checkIn).getTime();
@@ -2085,14 +2154,14 @@ class Database {
           time: autoCheckoutTimestamp,
           type: 'out',
           siteName: existingRecord.siteName || 'System',
-          messageText: 'Auto Check-Out (11:59 PM)',
+          messageText: 'Auto Check-Out (10:30 PM)',
           source: 'Auto'
         });
         punches.sort((a, b) => new Date(a.time) - new Date(b.time));
 
         const updatedNote = existingRecord.messageText
-          ? (existingRecord.messageText.includes('Auto Check-Out') ? existingRecord.messageText : `${existingRecord.messageText} | [Auto Check-Out: 11:59 PM]`)
-          : '[Auto Check-Out: 11:59 PM]';
+          ? (existingRecord.messageText.includes('Auto Check-Out') ? existingRecord.messageText : `${existingRecord.messageText} | [Auto Check-Out: 10:30 PM]`)
+          : '[Auto Check-Out: 10:30 PM]';
 
         const updatedDraft = {
           ...existingRecord,
@@ -2128,7 +2197,7 @@ class Database {
     if (closedCount > 0) {
       this.writeAtomic(db, true);
       this.syncToExcelAsync();
-      console.log(`[Auto-Closeout] Finalized ${closedCount} open check-in(s) at 11:59 PM cutoff.`);
+      console.log(`[Auto-Closeout] Finalized ${closedCount} open check-in(s) at 10:30 PM cutoff.`);
     }
     return closedCount;
   }

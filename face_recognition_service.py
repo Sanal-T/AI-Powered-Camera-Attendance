@@ -34,11 +34,13 @@ try:
         if sess_options is None:
             sess_options = ort.SessionOptions()
         
-        # Optimize CPU threads for multi-core host (balanced for 6 concurrent camera feeds)
+        # Optimize CPU threads for multi-core host and prevent DirectML memory pattern bloat
         sess_options.intra_op_num_threads = 2
         sess_options.inter_op_num_threads = 1
         sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if 'DmlExecutionProvider' in ort.get_available_providers():
+            sess_options.enable_mem_pattern = False
         
         # Pass the optimized options to the original constructor
         original_init(self_session, model_path, sess_options, *args, **kwargs)
@@ -96,6 +98,8 @@ class FaceRecognitionModel:
             # For multi-threaded 6-camera RTSP concurrent inference, CPUExecutionProvider provides
             # rock-solid sub-20ms latency without DirectML Windows device suspension issues.
             preferred_order = ['CUDAExecutionProvider', 'DmlExecutionProvider', 'CPUExecutionProvider']
+            if os.environ.get('ATTENDANCE_DISABLE_DIRECTML') == '1':
+                preferred_order.remove('DmlExecutionProvider')
             providers = [p for p in preferred_order if p in avail_providers]
             if not providers:
                 providers = ['CPUExecutionProvider']
@@ -128,8 +132,7 @@ class FaceRecognitionModel:
             dummy = np.zeros((480, 640, 3), dtype=np.uint8)
             with self.onnx_lock:
                 self.app.get(dummy)
-                self.fast_app.get(dummy)
-            logger.info("[Warm-up] Both detectors pre-JITted successfully (zero first-frame latency).")
+            logger.info("[Warm-up] Detector pre-JITted successfully (zero first-frame latency).")
         except Exception as e:
             logger.warning(f"[Warm-up] Warm-up failed (non-fatal): {e}")
 
@@ -256,10 +259,19 @@ class FaceRecognitionModel:
         min_dist = float('inf')
         max_allowed = max(55.0, bw * 0.65)
         for cf in c_faces:
+            if float(getattr(cf, 'det_score', 0.0)) < 0.48:
+                continue
             fx1 = cx1 + (cf.bbox[0] * proc_scale_x) / upscale
             fy1 = cy1 + (cf.bbox[1] * proc_scale_y) / upscale
             fx2 = cx1 + (cf.bbox[2] * proc_scale_x) / upscale
             fy2 = cy1 + (cf.bbox[3] * proc_scale_y) / upscale
+            fw_full = fx2 - fx1
+            fh_full = fy2 - fy1
+            if fw_full < 16.0 or fh_full < 16.0:
+                continue
+            f_ratio = fw_full / max(1.0, fh_full)
+            if f_ratio < 0.55 or f_ratio > 1.35:
+                continue
             fcx = (fx1 + fx2) / 2.0
             fcy = (fy1 + fy2) / 2.0
             dist = ((fcx - hp[0]) ** 2 + (fcy - hp[1]) ** 2) ** 0.5
@@ -327,44 +339,47 @@ class FaceRecognitionModel:
         """
         if hasattr(self, 'pose_session') and self.pose_session is not None:
             return
-        try:
-            import onnxruntime as ort
-            base_dir = os.path.dirname(__file__)
-            candidates = [
-                os.path.join(base_dir, 'yolo11n-pose.onnx'),
-                'yolo11n-pose.onnx',
-            ]
-            model_path = next((c for c in candidates if os.path.exists(c)), 'yolo11n-pose.onnx')
-            logger.info(f"[Pose-Tracker] Loading ultra-fast ONNX pose session from: {model_path}")
-            
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            
-            avail = ort.get_available_providers()
-            providers = []
-            if 'CUDAExecutionProvider' in avail:
-                providers.append('CUDAExecutionProvider')
-            if 'DmlExecutionProvider' in avail:
-                providers.append('DmlExecutionProvider')
-            providers.append('CPUExecutionProvider')
-            
-            self.pose_session = ort.InferenceSession(model_path, opts, providers=providers)
-            active_p = self.pose_session.get_providers()
-            logger.info(f"[Pose-Tracker] ONNX Runtime session initialized with: {active_p}")
-            
-            # Pre-warm session with dummy tensor
-            dummy = np.zeros((1, 3, 480, 480), dtype=np.float32)
-            with self.onnx_lock:
-                self.pose_session.run(None, {'images': dummy})
-            self.pose_model = True  # Flag to preserve hasattr checks
-        except Exception as e:
-            logger.error(f"[Pose-Tracker] Failed to load direct ONNX pose session: {e}")
-            self.pose_session = None
-            self.pose_model = None
+        with self.pose_lock:
+            if hasattr(self, 'pose_session') and self.pose_session is not None:
+                return
+            try:
+                import onnxruntime as ort
+                base_dir = os.path.dirname(__file__)
+                candidates = [
+                    os.path.join(base_dir, 'yolo11n-pose.onnx'),
+                    'yolo11n-pose.onnx',
+                ]
+                model_path = next((c for c in candidates if os.path.exists(c)), 'yolo11n-pose.onnx')
+                logger.info(f"[Pose-Tracker] Loading ultra-fast ONNX pose session from: {model_path}")
 
-    def detect_poses(self, frame: np.ndarray, conf: float = 0.28, imgsz: int = 480, nms_iou: float = 0.55) -> List[Dict]:
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+                avail = ort.get_available_providers()
+                providers = []
+                if 'CUDAExecutionProvider' in avail:
+                    providers.append('CUDAExecutionProvider')
+                if 'DmlExecutionProvider' in avail and os.environ.get('ATTENDANCE_DISABLE_DIRECTML') != '1':
+                    providers.append('DmlExecutionProvider')
+                    opts.enable_mem_pattern = False
+                providers.append('CPUExecutionProvider')
+
+                session = ort.InferenceSession(model_path, opts, providers=providers)
+                # Warm up before publishing the session to camera threads.
+                dummy = np.zeros((1, 3, 480, 480), dtype=np.float32)
+                with self.onnx_lock:
+                    session.run(None, {'images': dummy})
+                self.pose_session = session
+                logger.info(f"[Pose-Tracker] ONNX Runtime session initialized with: {session.get_providers()}")
+                self.pose_model = True  # Flag to preserve hasattr checks
+            except Exception as e:
+                logger.error(f"[Pose-Tracker] Failed to load direct ONNX pose session: {e}")
+                self.pose_session = None
+                self.pose_model = None
+
+    def detect_poses(self, frame: np.ndarray, conf: float = 0.45, imgsz: int = 480, nms_iou: float = 0.55) -> List[Dict]:
         """Detect person full bodies, head keypoints, torso, and leg/feet keypoints.
         Ultra-fast ~7.8ms DirectML GPU / CPU ONNX Runtime pipeline with human anatomy validation.
         """
@@ -384,7 +399,7 @@ class FaceRecognitionModel:
             canvas[dh:dh + nh, dw:dw + nw] = resized
             blob = cv2.dnn.blobFromImage(canvas, 1.0 / 255.0, (imgsz, imgsz), swapRB=True, crop=False)
 
-            # Direct C++ ONNX inference synchronized across camera threads
+            # Serialize DirectML calls across the live models.
             with self.onnx_lock:
                 preds = self.pose_session.run(None, {'images': blob})[0]  # shape: (1, 56, anchors)
 
@@ -425,8 +440,8 @@ class FaceRecognitionModel:
                 kpts = row[5:].reshape(-1, 3)
                 kpt_conf = 0.25
                 valid_kpts = int(np.sum(kpts[:, 2] > kpt_conf))
-                # Require stronger keypoint evidence on lower-confidence detections (filters parked vehicles/objects)
-                min_kpts = 3 if score < 0.40 else 2
+                # Require stronger keypoint evidence on borderline detections (filters parked scooters/objects)
+                min_kpts = 4 if score < 0.55 else 2
                 if valid_kpts < min_kpts:
                     continue
                 # Allow slightly wider upper-body boxes when clipped at the bottom edge with clear upper-body keypoints

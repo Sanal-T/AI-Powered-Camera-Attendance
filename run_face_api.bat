@@ -22,7 +22,12 @@ if exist "maintenance.lock" (
     ping 127.0.0.1 -n 3 >nul
     goto loop
 )
-"%PYTHON_DIR%\python.exe" face_recognition_api.py > face_api_stdout.log 2> face_api_stderr.log
+"%PYTHON_DIR%\python.exe" face_recognition_api.py --supervised > face_api_stdout.log 2> face_api_stderr.log
+:: Native access violation (0xC0000005), observed in the NVIDIA DirectML driver.
+if "%errorlevel%"=="-1073741819" (
+    echo [Supervisor] Native access violation. Retrying without DirectML.
+    set "ATTENDANCE_DISABLE_DIRECTML=1"
+)
 echo.
 echo [Supervisor] Face Recognition API crashed or exited. Restarting in 5 seconds...
 ping 127.0.0.1 -n 6 >nul

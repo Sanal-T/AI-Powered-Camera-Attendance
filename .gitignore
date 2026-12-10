@@ -35,3 +35,4 @@ test_live_overlay.jpg
 # Python cache files
 __pycache__/
 *.pyc
+/morning-recordings/

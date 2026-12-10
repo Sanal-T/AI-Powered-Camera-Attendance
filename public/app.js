@@ -602,38 +602,60 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }, 30000);
 
-  // ── High-FPS Smooth CCTV Preview Card Refresher ──
-  const activeStreamLoaders = new Set();
-  function startCctvCardStreamer() {
-    const previewImgs = document.querySelectorAll('.cctv-preview-img');
-    previewImgs.forEach(img => {
-      const camId = img.getAttribute('data-camera-id');
-      if (!camId || activeStreamLoaders.has(camId)) return;
-
-      activeStreamLoaders.add(camId);
-      const loadNext = () => {
-        // If element is removed from DOM or tab inactive, stop
-        if (!document.body.contains(img)) {
-          activeStreamLoaders.delete(camId);
-          return;
+  // One in-flight JPEG per card. Short requests leave browser connections
+  // available for other cameras and attendance events.
+  const activePreviews = new WeakSet();
+  async function runCameraPreview(img) {
+    if (activePreviews.has(img)) return;
+    activePreviews.add(img);
+    const card = img.parentElement;
+    const offline = img.nextElementSibling;
+    let displayedUrl;
+    try {
+      while (img.isConnected) {
+        if (document.hidden || card.offsetParent === null) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          continue;
         }
-        const nextImg = new Image();
-        nextImg.onload = () => {
-          img.src = nextImg.src;
-          setTimeout(loadNext, 120); // Smooth ~8 FPS live preview without connection exhaustion
-        };
-        nextImg.onerror = () => {
-          setTimeout(loadNext, 1500); // Retry gracefully if camera offline
-        };
-        nextImg.src = `/api/cctv/snapshot/${camId}?t=${Date.now()}`;
-      };
-      loadNext();
-    });
+        const started = performance.now();
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3000);
+        let delay = 1000 / 15;
+        let nextUrl;
+        try {
+          const url = '/api/cctv/snapshot/' + encodeURIComponent(img.dataset.cameraId);
+          const response = await fetch(url + '?max_width=640&quality=72', {
+            cache: 'no-store', signal: controller.signal
+          });
+          if (!response.ok) throw new Error('Snapshot unavailable');
+          nextUrl = URL.createObjectURL(await response.blob());
+          if (!img.isConnected) break;
+          img.src = nextUrl;
+          await img.decode();
+          if (displayedUrl) URL.revokeObjectURL(displayedUrl);
+          displayedUrl = nextUrl;
+          nextUrl = null;
+          img.style.display = '';
+          offline.style.display = 'none';
+        } catch {
+          img.style.display = 'none';
+          offline.style.display = 'flex';
+          delay = 750;
+        } finally {
+          clearTimeout(timeout);
+          if (nextUrl) URL.revokeObjectURL(nextUrl);
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, delay - (performance.now() - started))));
+      }
+    } finally {
+      if (displayedUrl) URL.revokeObjectURL(displayedUrl);
+      activePreviews.delete(img);
+    }
   }
 
   setInterval(() => {
     try {
-      startCctvCardStreamer();
+      document.querySelectorAll('.cctv-preview-img').forEach(runCameraPreview);
       // Also update HUD timestamps
       const timeEls = document.querySelectorAll('.cctv-hud-timestamp');
       const timeString = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ' ' + new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -1825,9 +1847,90 @@ function renderPunchesTable(r) {
 }
 
 // Camera Attendance Event Loaders
+function getCameraDateOffsetStr(daysAgo = 0) {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - daysAgo);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatCameraDayLabel(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr || '';
+  const d = new Date(`${dateStr}T00:00:00`);
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function updateCameraDaySelectOptions(daysMeta) {
+  const daySelect = document.getElementById('camera-filter-day');
+  if (!daySelect) return;
+
+  const todayStr = (daysMeta && daysMeta.today) || getCameraDateOffsetStr(0);
+  const yesterdayStr = (daysMeta && daysMeta.yesterday) || getCameraDateOffsetStr(1);
+  const prevVal = daySelect.value || 'today';
+  const recentActive = (daysMeta && Array.isArray(daysMeta.recentActiveDates) && daysMeta.recentActiveDates.length > 0)
+    ? daysMeta.recentActiveDates
+    : [todayStr, yesterdayStr, getCameraDateOffsetStr(2)];
+
+  const seen = new Set();
+  const options = [];
+  const addOption = (dateStr, label) => {
+    if (!dateStr || seen.has(dateStr)) return;
+    seen.add(dateStr);
+    options.push({ value: dateStr, label });
+  };
+
+  addOption(todayStr, `Today (${formatCameraDayLabel(todayStr)})`);
+
+  for (const d of recentActive) {
+    if (d === todayStr) continue;
+    if (d === yesterdayStr) {
+      addOption(d, `Yesterday (${formatCameraDayLabel(d)})`);
+    } else {
+      addOption(d, formatCameraDayLabel(d));
+    }
+  }
+
+  if (!seen.has(yesterdayStr)) {
+    addOption(yesterdayStr, `Yesterday (${formatCameraDayLabel(yesterdayStr)}) — 0 events`);
+  }
+
+  let targetVal = prevVal;
+  if (prevVal === 'today') targetVal = todayStr;
+  else if (prevVal === 'yesterday') targetVal = yesterdayStr;
+  if (!options.some(o => o.value === targetVal)) {
+    targetVal = todayStr;
+  }
+
+  daySelect.innerHTML = options
+    .map(o => `<option value="${o.value}">${o.label}</option>`)
+    .join('');
+  daySelect.value = targetVal;
+}
+
+function getSelectedCameraEventDate() {
+  const dayVal = document.getElementById('camera-filter-day')?.value || 'today';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dayVal)) return dayVal;
+  return dayVal === 'yesterday' ? getCameraDateOffsetStr(1) : getCameraDateOffsetStr(0);
+}
+
+function onCameraDayChange() {
+  refreshCameraEvents();
+}
+
 async function refreshCameraEvents() {
   try {
-    const resp = await fetch('/api/attendance/camera/events');
+    let daysMeta = null;
+    try {
+      const daysResp = await fetch('/api/attendance/camera/days');
+      if (daysResp.ok) daysMeta = await daysResp.json();
+    } catch (e) { /* fallback to local calendar dates */ }
+
+    updateCameraDaySelectOptions(daysMeta);
+    const selectedDate = getSelectedCameraEventDate();
+    const resp = await fetch(`/api/attendance/camera/events?date=${encodeURIComponent(selectedDate)}`);
     if (!resp.ok) throw new Error(`Camera events load failed (${resp.status})`);
     state.cameraEvents = await resp.json();
     renderCameraEventsTable(state.cameraEvents);
@@ -2154,9 +2257,15 @@ function renderCameraEventsTable(events) {
   const tbody = document.getElementById('camera-events-table-body');
   if (!tbody) return;
   tbody.innerHTML = "";
+  const countEl = document.getElementById('camera-events-count');
 
   if (!events || events.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-tertiary);">No camera attendance events recorded yet.</td></tr>`;
+    if (countEl) countEl.textContent = '0 events';
+    const daySelect = document.getElementById('camera-filter-day');
+    const dayLabel = (daySelect && daySelect.selectedOptions && daySelect.selectedOptions[0])
+      ? daySelect.selectedOptions[0].textContent
+      : 'selected date';
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-tertiary);">No camera attendance events recorded for ${escapeHtml(dayLabel)}.</td></tr>`;
     return;
   }
 
@@ -2171,8 +2280,14 @@ function renderCameraEventsTable(events) {
     return matchesSearch && matchesType && matchesSite;
   });
 
+  if (countEl) {
+    countEl.textContent = filtered.length === events.length
+      ? `${events.length} event${events.length === 1 ? '' : 's'}`
+      : `${filtered.length} of ${events.length} events`;
+  }
+
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-tertiary);">No camera events match the filter criteria.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-tertiary);">No camera events match the filter criteria.</td></tr>`;
     return;
   }
 
@@ -7114,7 +7229,7 @@ async function loadCctvCameras() {
       
       const previewHtml = isRunning 
         ? `<div class="cctv-camera-preview" onclick="window.enlargeCctvStream('${cam.id}', '${cam.name.replace(/'/g, "\\'")}')" style="width: 100%; aspect-ratio: 16/9; background: #000; border-radius: var(--border-radius-sm); overflow: hidden; margin-top: 4px; border: 1px solid var(--glass-border); display: flex; align-items: center; justify-content: center; position: relative; box-shadow: inset 0 0 20px rgba(0,0,0,0.8); cursor: pointer;">
-             <img class="cctv-preview-img" data-camera-id="${cam.id}" src="/api/cctv/snapshot/${cam.id}?t=${Date.now()}" style="width: 100%; height: 100%; object-fit: cover;" alt="Live Snapshot" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+             <img class="cctv-preview-img" data-camera-id="${cam.id}" style="width: 100%; height: 100%; object-fit: cover;" alt="Live camera preview">
              <div style="display: none; flex-direction: column; align-items: center; gap: 8px; color: var(--text-tertiary); font-size: 0.75rem;">
                <i data-lucide="video-off" style="width: 24px; height: 24px;"></i>
                <span>Preview stream offline</span>

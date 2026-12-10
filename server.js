@@ -2145,15 +2145,64 @@ app.post('/api/attendance/import-biometric', async (req, res) => {
 });
 
 // Camera attendance events
+app.get('/api/attendance/camera/days', (req, res) => {
+  const todayStr = getLocalDateString(new Date());
+  const y = new Date();
+  y.setHours(0, 0, 0, 0);
+  y.setDate(y.getDate() - 1);
+  const yesterdayStr = getLocalDateString(y);
+
+  const events = database.getCameraEvents() || [];
+  const countsByDate = {};
+  for (const ev of events) {
+    if (!ev) continue;
+    const evDate = ev.date || (ev.timestamp ? getLocalDateString(ev.timestamp) : '');
+    if (evDate) countsByDate[evDate] = (countsByDate[evDate] || 0) + 1;
+  }
+  const activeDatesDesc = Object.keys(countsByDate).sort((a, b) => b.localeCompare(a));
+  const recentActiveDates = activeDatesDesc.slice(0, 3);
+  const previousActiveDate = activeDatesDesc.find(d => d < todayStr) || null;
+
+  res.json({
+    today: todayStr,
+    yesterday: yesterdayStr,
+    previousActiveDate,
+    recentActiveDates,
+    countsByDate
+  });
+});
+
 app.get('/api/attendance/camera/events', (req, res) => {
   const { employeeId, date, limit, search } = req.query;
+  const twoDaysAgo = new Date();
+  twoDaysAgo.setHours(0, 0, 0, 0);
+  twoDaysAgo.setDate(twoDaysAgo.getDate() - 2);
+  const twoDaysAgoStr = getLocalDateString(twoDaysAgo);
+
   let events = database.getCameraEvents() || [];
+  const getEvDate = (e) => e.date || (e.timestamp ? getLocalDateString(e.timestamp) : '');
+  const recentActiveList = Array.from(
+    new Set(events.map(e => (e ? getEvDate(e) : '')).filter(Boolean))
+  )
+    .sort((a, b) => b.localeCompare(a))
+    .slice(0, 3);
+  const recentActiveSet = new Set(recentActiveList);
+  const oldestKeptDate = recentActiveList[recentActiveList.length - 1] || twoDaysAgoStr;
 
   if (employeeId) {
     events = events.filter(e => e.employeeId === employeeId);
   }
   if (date) {
-    events = events.filter(e => e.date === date);
+    events = events.filter(e => getEvDate(e) === date);
+    if (events.length === 0 && date < twoDaysAgoStr && date < oldestKeptDate) {
+      events = database.getArchivedCameraEvents({ employeeId, date });
+    }
+  } else if (!employeeId && !search) {
+    // Keep default unfiltered feed scoped to the 3-day retention window
+    events = events.filter(e => {
+      const evDate = getEvDate(e);
+      return !evDate || evDate >= twoDaysAgoStr || recentActiveSet.has(evDate);
+    });
   }
   if (search) {
     const q = search.toLowerCase();
@@ -2173,9 +2222,6 @@ app.get('/api/attendance/camera/events', (req, res) => {
     if (!isNaN(parsedLimit) && parsedLimit > 0) {
       events = events.slice(0, parsedLimit);
     }
-  } else if (!employeeId && !date && !search) {
-    // Default to latest 500 events to prevent massive payload size (13.3MB -> ~300KB)
-    events = events.slice(0, 500);
   }
 
   const sanitized = events.map(e => {
@@ -2491,37 +2537,7 @@ app.get('/api/face/health', async (req, res) => {
   }
 });
 
-// Proxy CCTV stream to Python service
-app.get('/api/cctv/stream/:id', (req, res) => {
-  const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
-  const targetUrl = `${FACE_RECOGNITION_SERVICE}/api/cctv/stream/${req.params.id}${qs}`;
-  const client = targetUrl.startsWith('https') ? require('https') : require('http');
-  client.get(targetUrl, (streamRes) => {
-    res.writeHead(streamRes.statusCode, streamRes.headers);
-    streamRes.pipe(res);
-  }).on('error', (err) => {
-    console.error('[CCTV Proxy] Stream error:', err.message);
-    res.status(503).send('Stream error');
-  });
-});
-
-// Proxy CCTV snapshot to Python service
-app.get('/api/cctv/snapshot/:id', async (req, res) => {
-  try {
-    const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
-    const response = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/snapshot/${req.params.id}${qs}`);
-    if (response.ok) {
-      const buffer = await response.arrayBuffer();
-      res.setHeader('Content-Type', response.headers.get('content-type') || 'image/jpeg');
-      res.send(Buffer.from(buffer));
-    } else {
-      res.status(response.status).send('Snapshot unavailable');
-    }
-  } catch (err) {
-    console.error('[CCTV Proxy] Snapshot error:', err.message);
-    res.status(503).send('Snapshot error');
-  }
-});
+// (CCTV stream and snapshot proxy routes are defined cleanly below with close-abort handling)
 
 // Resolve face ID (folder name) to employee database record
 function resolveEmployeeFromFaceId(faceId, employees) {
@@ -6864,14 +6880,14 @@ server.listen(PORT, () => {
     console.error("[CCTV Boot] Failed to auto-start cameras list:", err);
   }
 
-  // Run 11:59 PM auto-checkout (all active check-ins for today) plus rollover catch-up for prior dates
+  // Run 10:30 PM auto-checkout (all active check-ins for today) plus rollover catch-up for prior dates
   let lastEodCloseoutDate = null;
   let lastRolloverSweepDate = null;
   const runAutoCloseoutSweep = (label) => {
     try {
       const now = new Date();
       const todayStr = getLocalDateString(now);
-      const isEndOfDayCutoff = (now.getHours() === 23 && now.getMinutes() >= 59);
+      const isEndOfDayCutoff = (now.getHours() > 22 || (now.getHours() === 22 && now.getMinutes() >= 30));
       const shouldRunEod = isEndOfDayCutoff && lastEodCloseoutDate !== todayStr;
       const shouldCatchUpRollover = lastRolloverSweepDate !== todayStr;
 
@@ -6881,7 +6897,13 @@ server.listen(PORT, () => {
         shouldRunEod ? { includeDate: todayStr } : {}
       );
       if (shouldRunEod) lastEodCloseoutDate = todayStr;
-      if (shouldCatchUpRollover) lastRolloverSweepDate = todayStr;
+      if (shouldCatchUpRollover) {
+        lastRolloverSweepDate = todayStr;
+        const pruneRes = database.pruneCameraEventsToRecentDays(3);
+        if (pruneRes.archived > 0) {
+          console.log(`[${label}] Archived ${pruneRes.archived} camera event(s) older than 3 days (kept ${pruneRes.kept}).`);
+        }
+      }
 
       if (closed > 0) {
         invalidateCache('stats');
@@ -6895,7 +6917,7 @@ server.listen(PORT, () => {
   };
 
   runAutoCloseoutSweep('Startup Sweep');
-  setInterval(() => runAutoCloseoutSweep('11:59 PM Auto-Checkout'), 30 * 1000);
+  setInterval(() => runAutoCloseoutSweep('10:30 PM Auto-Checkout'), 30 * 1000);
 
   // ── Python API Watchdog ─────────────────────────────────────────────────────
   // Polls every 15 seconds. If the Python API was offline and just came back,
