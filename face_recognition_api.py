@@ -44,6 +44,7 @@ EMBEDDINGS_FILE = os.path.join(os.path.dirname(__file__), 'data', 'employee_embe
 CAMERA_CONFIGS_FILE = os.path.join(os.path.dirname(__file__), 'data', 'camera_configs.json')
 
 camera_config_lock = threading.Lock()
+training_lock = threading.Lock()
 
 def _save_camera_config(camera_id, config):
     """Persist camera config to disk so cameras survive Python API restarts."""
@@ -189,29 +190,28 @@ def train_embeddings():
         if not os.path.exists(images_dir):
             return jsonify({'error': f'Directory not found: {images_dir}'}), 404
         
-        if employee_id:
-            logger.info(f"Targeted training requested for employee: {employee_id}")
-            if model.embeddings_db:
-                model.embeddings_db.pop(employee_id, None)
-            force_retrain = False
-            
         logger.info(f"Training embeddings from {images_dir} (force: {force_retrain}, target: {employee_id})")
-        
-        # Callback to save intermediate embeddings dynamically
+        trained = False
+
         def save_cb():
+            nonlocal trained
             os.makedirs(os.path.dirname(EMBEDDINGS_FILE), exist_ok=True)
-            model.save_embeddings(EMBEDDINGS_FILE)
-            
-        # Train model with incremental resume capability
-        embeddings = model.train_employee_embeddings(
-            images_dir, 
-            force_retrain=force_retrain, 
-            save_callback=save_cb
-        )
-        
-        # Final save
-        save_cb()
-        
+            if not model.save_embeddings(EMBEDDINGS_FILE):
+                raise OSError("Could not save training embeddings")
+            trained = True
+
+        with training_lock:
+            embeddings = model.train_employee_embeddings(
+                images_dir,
+                force_retrain=force_retrain,
+                save_callback=save_cb,
+                target_employee=employee_id,
+            )
+            if employee_id and not trained:
+                return jsonify({'error': 'No usable training images found for this employee'}), 422
+            if not trained:
+                save_cb()
+
         return jsonify({
             'success': True,
             'message': f'Trained embeddings for {len(embeddings)} employees',

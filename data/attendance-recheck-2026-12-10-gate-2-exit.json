@@ -1,0 +1,35 @@
+{
+  "threshold": 0.4,
+  "crossing": "2026-12-10T13:02:16.503Z",
+  "video": "/uploads/camera_videos/video_1796907742861_unknown.mp4",
+  "checkedAt": "2026-12-11T04:15:26.567Z",
+  "results": [
+    {
+      "id": "cctv_log_20ecb533b5cb46b68aaa719ccb15dee1",
+      "match": null,
+      "audit": {
+        "frames_read": 58,
+        "frames_with_faces": 48,
+        "anchored_frames": 6,
+        "best_anchor_similarity": null,
+        "best_anchor_face_width": null,
+        "ambiguous_frames": 0,
+        "anchor_gallery_score": 0.16213354468345642,
+        "crop_size": [
+          202,
+          159
+        ],
+        "best_crop_similarity": 0.9557052850723267,
+        "anchor_source": "video frame matched to saved crop",
+        "anchor_sample_index": 41,
+        "distinct_samples": 6,
+        "qualified_frames": 0,
+        "above_threshold": 0,
+        "best_score": 0.2738102972507477,
+        "reason": "below employee threshold"
+      },
+      "stillUnknown": true,
+      "recoveredPunches": []
+    }
+  ]
+}

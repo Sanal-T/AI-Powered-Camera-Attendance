@@ -9,6 +9,7 @@ import json
 import base64
 import traceback
 import threading
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 import numpy as np
@@ -685,7 +686,7 @@ class FaceRecognitionModel:
                 
         return list(unique_matches.items())
     
-    def train_employee_embeddings(self, employee_images_dir: str, force_retrain: bool = False, save_callback=None) -> Dict[str, np.ndarray]:
+    def train_employee_embeddings(self, employee_images_dir: str, force_retrain: bool = False, save_callback=None, target_employee=None) -> Dict[str, np.ndarray]:
         """
         Train/build embeddings database from employee images with image embeddings cache
         """
@@ -696,7 +697,8 @@ class FaceRecognitionModel:
             return embeddings_db
         
         employee_dirs = [d for d in os.listdir(employee_images_dir) 
-                        if os.path.isdir(os.path.join(employee_images_dir, d))]
+                        if (target_employee is None or d == target_employee)
+                        and os.path.isdir(os.path.join(employee_images_dir, d))]
         
         logger.info(f"Training embeddings for {len(employee_dirs)} employees (force_retrain={force_retrain})")
         
@@ -714,7 +716,7 @@ class FaceRecognitionModel:
         
         for employee_id in employee_dirs:
             # Skip if already trained and not forcing a retrain
-            if employee_id in embeddings_db and not force_retrain:
+            if employee_id in embeddings_db and not force_retrain and target_employee is None:
                 logger.info(f"Skipping already trained employee: {employee_id}")
                 continue
                 
@@ -735,7 +737,13 @@ class FaceRecognitionModel:
                     embedding = np.array(image_cache[cache_key], dtype=np.float32)
                 else:
                     image_path = os.path.join(employee_path, image_file)
-                    embedding = self.extract_face_embedding(image_path)
+                    if image_file.startswith('cctv_'):
+                        try:
+                            embedding = self.extract_face_embedding(image_path, raise_errors=True)
+                        except ValueError:
+                            logger.warning(f"Skipping CCTV training sample without one detectable face: {cache_key}")
+                    else:
+                        embedding = self.extract_face_embedding(image_path)
                     if embedding is not None:
                         image_cache[cache_key] = embedding.tolist()
                         cache_updated = True
@@ -786,13 +794,22 @@ class FaceRecognitionModel:
                 for emp_id, embedding in self.embeddings_db.items()
             }
             
-            with open(save_path, 'w') as f:
-                json.dump(embeddings_json, f)
-            
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(save_path), delete=False) as f:
+                    temporary_path = f.name
+                    json.dump(embeddings_json, f)
+                os.replace(temporary_path, save_path)
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+
             logger.info(f"Embeddings saved to {save_path}")
+            return True
         except Exception as e:
             logger.error(f"Failed to save embeddings: {e}")
-    
+            return False
+
     def load_embeddings(self, load_path: str):
         """Load embeddings database from file"""
         try:

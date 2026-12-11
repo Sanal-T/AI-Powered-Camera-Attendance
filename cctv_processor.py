@@ -1090,8 +1090,8 @@ class CCTVStreamProcessor(threading.Thread):
                         except Exception as reload_err:
                             logger.error(f"[{self.name}] Failed to reload embeddings: {reload_err}")
 
-                    # Strict FPS pacing: ~8 FPS with active tracks/people (125ms), ~3 FPS when empty (330ms)
-                    min_interval = 0.125 if (len(self.tracks) > 0 or getattr(self, '_had_active_pose', False)) else 0.33
+                    # Strict FPS pacing: up to 10 FPS with active tracks/people (100ms), ~3 FPS when empty (330ms)
+                    min_interval = 0.10 if (len(self.tracks) > 0 or getattr(self, '_had_active_pose', False)) else 0.33
                     now_t = time.time()
                     elapsed = now_t - getattr(self, "_last_infer_t", 0.0)
                     if elapsed < min_interval:

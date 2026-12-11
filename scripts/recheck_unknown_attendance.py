@@ -50,6 +50,41 @@ def unanimous_match(scores, ids, audit=None):
     return None
 
 
+def linked_video_faces(video_faces, anchor_frame, anchor_face):
+    """Follow the crop-matched face while its position is unambiguous."""
+    linked = {anchor_frame: anchor_face}
+    for direction in (-1, 1):
+        previous = anchor_face[1]
+        previous_index = anchor_frame
+        velocity = np.zeros(2)
+        missed = 0
+        for index in range(anchor_frame + direction, -1 if direction < 0 else len(video_faces), direction):
+            elapsed = abs(index - previous_index)
+            predicted = previous + np.tile(velocity * elapsed, 2)
+            matches = [candidate for candidate in video_faces[index]
+                       if max(face_overlap(previous, candidate[1]), face_overlap(predicted, candidate[1])) >= 0.30]
+            if len(matches) > 1:
+                break
+            if not matches:
+                missed += 1
+                if missed > 1:
+                    break
+                continue
+            missed = 0
+            linked[index] = matches[0]
+            box = matches[0][1]
+            velocity = ((box[:2] + box[2:]) - (previous[:2] + previous[2:])) / (2 * elapsed)
+            previous, previous_index = box, index
+    return linked
+
+
+def face_overlap(first, second):
+    overlap = np.maximum(0, np.minimum(first[2:], second[2:]) - np.maximum(first[:2], second[:2]))
+    intersection = float(np.prod(overlap))
+    union = float(np.prod(first[2:] - first[:2]) + np.prod(second[2:] - second[:2])) - intersection
+    return intersection / union if union > 0 else 0.0
+
+
 def inspect_clip(model, raw_path, video_path, matrix, ids, audit):
     raw = cv2.imread(raw_path)
     if raw is None:
@@ -59,20 +94,23 @@ def inspect_clip(model, raw_path, video_path, matrix, ids, audit):
     pad = max(raw.shape[:2]) // 4
     crop = cv2.copyMakeBorder(raw, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
     faces, pixels = model.detect_faces(crop)
-    if len(faces) != 1:
-        audit["reason"] = "saved crop did not yield exactly one face"
-        return None
-    face = model.extract_embedding_for_face(pixels, faces[0])
-    anchor = unit(face.embedding) if face.embedding is not None else None
-    if anchor is None:
-        audit["reason"] = "unusable saved face embedding"
-        return None
+    anchor = None
+    if len(faces) == 1:
+        face = model.extract_embedding_for_face(pixels, faces[0])
+        if face.embedding is not None:
+            anchor = unit(face.embedding)
 
+    # A crop can be too tight or blurred for landmarks but still match its clip pixels.
+    template = cv2.resize(cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY), (48, 48)) if anchor is None else None
+    usable_template = template is not None and template.std() > 0
+    video_faces = []
+    fallback_anchor = None
+    best_crop_score = 0.0
     capture = cv2.VideoCapture(video_path)
     samples = []
     audit.update(frames_read=0, frames_with_faces=0, anchored_frames=0,
                  best_anchor_similarity=None, best_anchor_face_width=None,
-                 ambiguous_frames=0, anchor_gallery_score=float(np.max(matrix @ anchor)),
+                 ambiguous_frames=0, anchor_gallery_score=float(np.max(matrix @ anchor)) if anchor is not None else None,
                  crop_size=list(raw.shape[:2]))
     try:
         stride = max(1, int(np.ceil(capture.get(cv2.CAP_PROP_FRAME_COUNT) / 180)))
@@ -88,31 +126,69 @@ def inspect_clip(model, raw_path, video_path, matrix, ids, audit):
             audit["frames_read"] += 1
             audit["frames_with_faces"] += int(bool(len(faces)))
             candidates = []
+            crop_matches = []
             for face in faces:
                 if min(face.bbox[2:] - face.bbox[:2]) < 22:
                     continue
                 fitted = model.extract_embedding_for_face(pixels, face)
                 vector = unit(fitted.embedding) if fitted.embedding is not None else None
-                if vector is not None:
-                    candidates.append((float(vector @ anchor), vector, int(face.bbox[2] - face.bbox[0])))
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            if candidates and (audit["best_anchor_similarity"] is None or candidates[0][0] > audit["best_anchor_similarity"]):
-                audit["best_anchor_similarity"] = candidates[0][0]
-                audit["best_anchor_face_width"] = candidates[0][2]
-            if not candidates or candidates[0][0] < 0.55:
-                continue
-            if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08:
-                audit["ambiguous_frames"] += 1
-                continue
-            audit["anchored_frames"] += 1
-            vector = candidates[0][1]
-            if all(float(vector @ prior) < 0.995 for prior in samples):
-                samples.append(vector)
+                if vector is None:
+                    continue
+                x1, y1, x2, y2 = map(int, face.bbox)
+                candidate = (vector, face.bbox)
+                candidates.append(candidate)
+                if usable_template:
+                    pad_x, pad_y = int((x2 - x1) * 0.15), int((y2 - y1) * 0.15)
+                    roi = pixels[max(0, y1 - pad_y):y2 + pad_y, max(0, x1 - pad_x):x2 + pad_x]
+                    if roi.size:
+                        gray = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (48, 48))
+                        score = float(cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)[0, 0])
+                        crop_matches.append((score, candidate))
+
+            if crop_matches:
+                crop_matches.sort(key=lambda item: item[0], reverse=True)
+                score, candidate = crop_matches[0]
+                if score > best_crop_score and (len(crop_matches) == 1 or score - crop_matches[1][0] >= 0.08):
+                    best_crop_score, fallback_anchor = score, (len(video_faces), candidate)
+            video_faces.append(candidates)
     finally:
         capture.release()
     if not audit["frames_read"]:
         audit["reason"] = "no readable video frames"
         return None
+    if anchor is None:
+        audit["best_crop_similarity"] = best_crop_score
+        if best_crop_score < 0.80:
+            audit["reason"] = "saved crop could not be linked to a video face"
+            return None
+        anchor_frame, anchor_face = fallback_anchor
+        audit["anchor_source"] = "video frame matched to saved crop"
+        audit["anchor_sample_index"] = anchor_frame
+        audit["anchor_gallery_score"] = float(np.max(matrix @ anchor_face[0]))
+        linked = linked_video_faces(video_faces, anchor_frame, anchor_face)
+        audit["anchored_frames"] = len(linked)
+        audit["linked_sample_indices"] = sorted(linked)
+        for index in sorted(linked):
+            vector = linked[index][0]
+            if all(float(vector @ prior) < 0.995 for prior in samples):
+                samples.append(vector)
+        return unanimous_match([matrix @ sample for sample in samples], ids, audit)
+
+    for frame_faces in video_faces:
+        candidates = [(float(vector @ anchor), vector, int(box[2] - box[0])) for vector, box in frame_faces]
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if candidates and (audit["best_anchor_similarity"] is None or candidates[0][0] > audit["best_anchor_similarity"]):
+            audit["best_anchor_similarity"] = candidates[0][0]
+            audit["best_anchor_face_width"] = candidates[0][2]
+        if not candidates or candidates[0][0] < 0.55:
+            continue
+        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08:
+            audit["ambiguous_frames"] += 1
+            continue
+        audit["anchored_frames"] += 1
+        vector = candidates[0][1]
+        if all(float(vector @ prior) < 0.995 for prior in samples):
+            samples.append(vector)
     return unanimous_match([matrix @ sample for sample in samples], ids, audit)
 
 

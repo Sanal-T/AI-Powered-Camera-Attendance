@@ -1,0 +1,112 @@
+[
+  {
+    "employee": "Deepthy K C",
+    "cameraEvent": "cctv_log_3c90201c-98b5-4fd7-821b-f374e3acb848",
+    "crossing": "2026-12-10T03:33:34.168Z",
+    "assignedAt": "2026-12-10T04:02:10.126Z",
+    "sample": "cctv_1796875330128.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 0.99999998194027,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Sanal T",
+    "cameraEvent": "cctv_log_93e29df3-f9ef-404b-90bc-ca4ceacae52e",
+    "crossing": "2026-12-09T12:46:58.650Z",
+    "assignedAt": "2026-12-10T04:07:01.294Z",
+    "sample": "cctv_1796875621296.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 0.9999999827759449,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Neethu Vijayan",
+    "cameraEvent": "cctv_log_c861d52d-c091-4c20-996e-c78a8a3ee8c5",
+    "crossing": "2026-12-11T03:28:03.492Z",
+    "assignedAt": "2026-12-11T03:38:48.123Z",
+    "sample": "cctv_1796960328127.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 1.000000026441143,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Deepthy K C",
+    "cameraEvent": "cctv_log_c68b50c1-a1f8-437e-a263-cced7cda4bff",
+    "crossing": "2026-12-11T03:35:01.295Z",
+    "assignedAt": "2026-12-11T03:41:56.417Z",
+    "sample": "cctv_1796960516420.jpg",
+    "hasCachedEmbedding": true,
+    "activeReference": true,
+    "trainingSetCosine": 0.99999998194027,
+    "contributionVerified": true
+  },
+  {
+    "employee": "Remanan N N",
+    "cameraEvent": "cctv_log_0a9b1134-733c-469a-851c-ceb86b062e4a",
+    "crossing": "2026-12-11T03:41:18.448Z",
+    "assignedAt": "2026-12-11T03:42:10.298Z",
+    "sample": "cctv_1796960530300.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 0.9999999867257777,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Shinodh N T",
+    "cameraEvent": "cctv_log_313bf1b9-5ed2-4026-ab24-863fcea8fc9f",
+    "crossing": "2026-12-11T03:20:39.945Z",
+    "assignedAt": "2026-12-11T03:43:14.044Z",
+    "sample": "cctv_1796960594047.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 1.0000000352008058,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Shyam Murali",
+    "cameraEvent": "cctv_log_b2033b18-b654-4cb1-9811-32383222c924",
+    "crossing": "2026-12-10T13:02:16.503Z",
+    "assignedAt": "2026-12-11T04:29:13.266Z",
+    "sample": "cctv_1796963353268.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 1.0000000006816772,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Sreelakshmi R",
+    "cameraEvent": "cctv_log_0525839e-51ec-4f32-a9f2-740dfacb3587",
+    "crossing": "2026-12-10T12:55:08.856Z",
+    "assignedAt": "2026-12-11T04:32:55.776Z",
+    "sample": "cctv_1796963575779.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 1.0000000125427793,
+    "contributionVerified": false
+  },
+  {
+    "employee": "Niranjan Bose",
+    "cameraEvent": "cctv_log_d133debc-2ea5-4d06-a143-a8f85d7d2aa3",
+    "crossing": "2026-12-10T13:36:00.885Z",
+    "assignedAt": "2026-12-11T04:34:44.348Z",
+    "sample": "cctv_1796963684350.jpg",
+    "hasCachedEmbedding": true,
+    "activeReference": true,
+    "trainingSetCosine": 1.0000000603686285,
+    "contributionVerified": true
+  },
+  {
+    "employee": "Anish Kumar Mk",
+    "cameraEvent": "cctv_log_df856730-22b7-411a-8a9b-f271ac7e0a28",
+    "crossing": "2026-12-11T03:06:36.710Z",
+    "assignedAt": "2026-12-11T04:46:21.352Z",
+    "sample": "cctv_1796964381354.jpg",
+    "hasCachedEmbedding": false,
+    "activeReference": true,
+    "trainingSetCosine": 1.0000000279796935,
+    "contributionVerified": false
+  }
+]
