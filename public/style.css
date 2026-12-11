@@ -2279,6 +2279,21 @@ textarea.form-control {
   font-weight: 500;
 }
 
+/* Current Date */
+.day-cell.today {
+  outline: 1.5px solid var(--color-primary);
+  outline-offset: -1px;
+  font-weight: 700;
+}
+
+.day-cell.active-day {
+  cursor: pointer;
+}
+
+.day-cell.active-day:not(.holiday):hover {
+  background: var(--glass-highlight);
+}
+
 /* Public Holidays (Glowing Rose color) */
 .day-cell.holiday {
   background: var(--color-error-bg);
@@ -2329,6 +2344,146 @@ textarea.form-control {
     max-height: none;
     overflow-y: visible;
   }
+}
+
+/* Holiday Year Switcher & Preset Modal */
+.holiday-year-switcher {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--border-radius-sm);
+  overflow: hidden;
+  height: 38px;
+}
+
+.btn-year-nav {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  width: 32px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.btn-year-nav:hover {
+  background: var(--glass-border);
+  color: var(--text-primary);
+}
+
+.btn-year-nav i,
+.btn-year-nav svg {
+  width: 16px;
+  height: 16px;
+}
+
+.holiday-year-select {
+  background: transparent;
+  border: none;
+  border-left: 1px solid var(--glass-border);
+  border-right: 1px solid var(--glass-border);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 700;
+  padding: 0 10px;
+  height: 100%;
+  cursor: pointer;
+  outline: none;
+}
+
+.holiday-year-select option {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+}
+
+.holiday-preset-desc {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+  line-height: 1.45;
+}
+
+.holiday-preset-actions-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 0.78rem;
+}
+
+.holiday-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 44vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.holiday-preset-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--border-radius-sm);
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.holiday-preset-item:hover {
+  border-color: var(--glass-highlight);
+}
+
+.holiday-preset-item.already-exists {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.holiday-preset-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.holiday-preset-left input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-primary);
+  cursor: pointer;
+}
+
+.holiday-preset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.holiday-preset-name {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.holiday-preset-meta {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.holiday-preset-note {
+  font-size: 0.72rem;
+  color: var(--color-warning);
 }
 
 /* ==========================================================================

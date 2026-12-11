@@ -19,7 +19,7 @@
   <!-- Socket.io -->
   <script src="/socket.io/socket.io.js"></script>
   <!-- Custom Stylesheet -->
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20261211">
   <!-- Sidebar Collapse State Restorer (Prevents Layout Flash on Load) -->
   <script>
     if (localStorage.getItem('sidebar-collapsed') === 'true') {
@@ -147,7 +147,19 @@
               <h3><i data-lucide="calendar"></i> Company Public Holidays</h3>
               <span class="badge badge-primary" id="holidays-count-badge">0 holidays</span>
             </div>
-            <div class="header-right button-group" style="display: flex; gap: 8px;">
+            <div class="header-right button-group" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+              <div class="holiday-year-switcher" title="Switch Calendar Year">
+                <button type="button" class="btn-year-nav" onclick="changeHolidayYear(-1)" title="Previous Year" aria-label="Previous Year">
+                  <i data-lucide="chevron-left"></i>
+                </button>
+                <select id="holiday-year-select" class="holiday-year-select" onchange="setHolidayYear(this.value)" aria-label="Select Holiday Year"></select>
+                <button type="button" class="btn-year-nav" onclick="changeHolidayYear(1)" title="Next Year" aria-label="Next Year">
+                  <i data-lucide="chevron-right"></i>
+                </button>
+              </div>
+              <button type="button" id="btn-holiday-autofill" class="btn btn-secondary btn-icon" onclick="openHolidayPresetModal()">
+                <i data-lucide="sparkles"></i> <span id="btn-holiday-autofill-label">Auto-Fill Year</span>
+              </button>
               <button id="btn-holiday-undo" class="btn-undo" onclick="TransactionManager.undo()" title="Undo (Ctrl+Z)" disabled>
                 <i data-lucide="rotate-ccw"></i> Undo
               </button>
@@ -180,7 +192,7 @@
               
               <!-- Right side: Visual calendar grid cards -->
               <div class="holiday-grid-container" id="holiday-calendar-grid">
-                <!-- Loaded dynamically (Month grids of 2026) -->
+                <!-- Loaded dynamically (Month grids of selected year) -->
               </div>
             </div>
           </div>
@@ -218,11 +230,33 @@
     </div>
   </div>
 
+  <!-- POPUP MODAL: Auto-Fill / Preset Holidays -->
+  <div class="modal" id="holiday-preset-modal">
+    <div class="modal-content glass-card" style="max-width: 580px;">
+      <div class="modal-header">
+        <h3 id="holiday-preset-title">Auto-Fill Holidays</h3>
+        <button class="btn-close" onclick="closeHolidayPresetModal()">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="holiday-preset-desc" class="holiday-preset-desc"></p>
+        <div class="holiday-preset-actions-bar">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAllHolidayPresets(true)">Select All New</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAllHolidayPresets(false)">Clear All</button>
+        </div>
+        <div id="holiday-preset-list" class="holiday-preset-list"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" onclick="closeHolidayPresetModal()">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btn-confirm-holiday-preset" onclick="applyHolidayPreset()">Add Selected Holidays</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Lucide Script Boot -->
   <script>
     lucide.createIcons();
   </script>
   <!-- Frontend Controller Script -->
-  <script src="app.js"></script>
+  <script src="app.js?v=20261211"></script>
 </body>
 </html>

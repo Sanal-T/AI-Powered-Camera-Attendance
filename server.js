@@ -1829,6 +1829,19 @@ app.post('/api/holidays', (req, res) => {
   }
 });
 
+app.post('/api/holidays/batch', (req, res) => {
+  try {
+    const { holidays, overwrite } = req.body || {};
+    if (!Array.isArray(holidays)) {
+      return res.status(400).json({ error: 'Request body must include a holidays array.' });
+    }
+    const result = database.saveHolidaysBatch(holidays, { overwrite: Boolean(overwrite) });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.delete('/api/holidays/:date', (req, res) => {
   try {
     database.deleteHoliday(req.params.date);

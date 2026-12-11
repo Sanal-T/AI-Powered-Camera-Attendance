@@ -2863,6 +2863,47 @@ class Database {
     return holiday;
   }
 
+  saveHolidaysBatch(holidays, { overwrite = false } = {}) {
+    if (!Array.isArray(holidays)) {
+      throw new Error('holidays must be an array');
+    }
+
+    const db = this.read();
+    if (!db.holidays) db.holidays = [];
+
+    const added = [];
+    let updated = 0;
+    let skipped = 0;
+
+    for (const item of holidays) {
+      const date = item && typeof item.date === 'string' ? item.date.trim() : '';
+      const name = item && typeof item.name === 'string' ? item.name.trim() : '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !name) {
+        skipped++;
+        continue;
+      }
+
+      const index = db.holidays.findIndex(h => h.date === date);
+      if (index >= 0) {
+        if (overwrite) {
+          db.holidays[index] = { ...db.holidays[index], date, name };
+          updated++;
+        } else {
+          skipped++;
+        }
+      } else {
+        const entry = { date, name };
+        db.holidays.push(entry);
+        added.push(entry);
+      }
+    }
+
+    db.holidays.sort((a, b) => a.date.localeCompare(b.date));
+    this.writeAtomic(db);
+    this.syncToExcelAsync();
+    return { added, updated, skipped, holidays: db.holidays };
+  }
+
   deleteHoliday(date) {
     const db = this.read();
     if (!db.holidays) return;

@@ -229,9 +229,19 @@ const TransactionManager = {
     return '';
   },
 
+  ensureContainer() {
+    let container = document.getElementById('notification-container');
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'notification-container';
+      container.style.cssText = 'position: fixed; bottom: 24px; right: 24px; z-index: 9999; display: flex; flex-direction: column; gap: 10px; pointer-events: none;';
+      document.body.appendChild(container);
+    }
+    return container;
+  },
+
   showToast(type, data) {
-    const container = document.getElementById('notification-container');
-    if (!container) return;
+    const container = this.ensureContainer();
 
     const toast = document.createElement('div');
     toast.className = 'glass-card toast-notification';
@@ -292,8 +302,7 @@ const TransactionManager = {
   },
 
   showStatusToast(message, isError = false) {
-    const container = document.getElementById('notification-container');
-    if (!container) return;
+    const container = this.ensureContainer();
 
     const toast = document.createElement('div');
     toast.className = 'glass-card toast-notification';
@@ -6428,23 +6437,146 @@ function exportTravelExcel() {
 // PUBLIC HOLIDAYS CONTROLLER & GRID BUILDER
 // ==========================================================================
 let stateHolidays = [];
+let selectedHolidayYear = new Date().getFullYear();
+
+const HOLIDAY_PRESETS_BY_YEAR = {
+  2026: [
+    { date: '2026-01-26', name: 'Republic Day' },
+    { date: '2026-03-20', name: 'Ramzan' },
+    { date: '2026-04-03', name: 'Good Friday' },
+    { date: '2026-04-15', name: 'Vishu' },
+    { date: '2026-08-12', name: 'Karkidaka Vavu' },
+    { date: '2026-08-15', name: 'Independence Day' },
+    { date: '2026-08-24', name: 'Onam Celebration' },
+    { date: '2026-08-25', name: 'First Onam' },
+    { date: '2026-08-26', name: 'Thiruvonam' },
+    { date: '2026-10-02', name: 'Gandhi Jayanti' },
+    { date: '2026-10-20', name: 'Pooja (Mahanavami)' },
+    { date: '2026-12-25', name: 'Christmas Day' }
+  ],
+  2027: [
+    { date: '2027-01-26', name: 'Republic Day' },
+    { date: '2027-03-10', name: 'Ramzan', note: 'Tentative (subject to moon sighting)' },
+    { date: '2027-03-26', name: 'Good Friday' },
+    { date: '2027-04-15', name: 'Vishu' },
+    { date: '2027-08-02', name: 'Karkidaka Vavu' },
+    { date: '2027-08-15', name: 'Independence Day', note: 'Falls on Sunday' },
+    { date: '2027-09-10', name: 'Onam Celebration', note: 'Day before First Onam (adjustable)' },
+    { date: '2027-09-11', name: 'First Onam' },
+    { date: '2027-09-12', name: 'Thiruvonam', note: 'Falls on Sunday' },
+    { date: '2027-10-02', name: 'Gandhi Jayanti' },
+    { date: '2027-10-09', name: 'Pooja (Mahanavami)' },
+    { date: '2027-12-25', name: 'Christmas Day' }
+  ]
+};
+
+const FIXED_ANNUAL_HOLIDAYS = [
+  { monthDay: '01-26', name: 'Republic Day' },
+  { monthDay: '04-15', name: 'Vishu' },
+  { monthDay: '08-15', name: 'Independence Day' },
+  { monthDay: '10-02', name: 'Gandhi Jayanti' },
+  { monthDay: '12-25', name: 'Christmas Day' }
+];
+
+function parseDateParts(dateStr) {
+  const [y, m, d] = String(dateStr || '').split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d);
+}
+
+function getHolidayDayName(dateStr) {
+  const dt = parseDateParts(dateStr);
+  if (!dt || isNaN(dt.getTime())) return '—';
+  return dt.toLocaleDateString('en-US', { weekday: 'long' });
+}
+
+function getPresetCandidatesForYear(year) {
+  const numericYear = Number(year);
+  if (HOLIDAY_PRESETS_BY_YEAR[numericYear]) {
+    return HOLIDAY_PRESETS_BY_YEAR[numericYear];
+  }
+  return FIXED_ANNUAL_HOLIDAYS.map(item => ({
+    date: `${numericYear}-${item.monthDay}`,
+    name: item.name,
+    note: 'Fixed annual holiday'
+  }));
+}
+
+function syncHolidayYearOptions(holidays) {
+  const select = document.getElementById('holiday-year-select');
+  if (!select) return;
+
+  const currentYear = new Date().getFullYear();
+  const years = new Set();
+  for (let y = currentYear - 1; y <= currentYear + 4; y++) {
+    years.add(y);
+  }
+  years.add(selectedHolidayYear);
+  (holidays || []).forEach(h => {
+    const y = parseInt(String(h.date || '').slice(0, 4), 10);
+    if (!isNaN(y)) years.add(y);
+  });
+
+  const sortedYears = Array.from(years).sort((a, b) => a - b);
+  select.innerHTML = sortedYears.map(y => `<option value="${y}">${y}</option>`).join('');
+  select.value = String(selectedHolidayYear);
+}
+
+function updateHolidayAutoFillButton() {
+  const label = document.getElementById('btn-holiday-autofill-label');
+  if (!label) return;
+  if (HOLIDAY_PRESETS_BY_YEAR[selectedHolidayYear]) {
+    label.textContent = `Load ${selectedHolidayYear} Preset`;
+  } else {
+    label.textContent = `Copy Fixed to ${selectedHolidayYear}`;
+  }
+}
+
+function renderHolidaysView() {
+  const yearPrefix = `${selectedHolidayYear}-`;
+  const yearHolidays = stateHolidays.filter(h => String(h.date || '').startsWith(yearPrefix));
+
+  const badge = document.getElementById('holidays-count-badge');
+  if (badge) {
+    const totalCount = stateHolidays.length;
+    const countLabel = `${yearHolidays.length} holiday${yearHolidays.length === 1 ? '' : 's'} (${selectedHolidayYear})`;
+    badge.textContent = totalCount !== yearHolidays.length ? `${countLabel} • ${totalCount} total` : countLabel;
+  }
+
+  syncHolidayYearOptions(stateHolidays);
+  updateHolidayAutoFillButton();
+  renderHolidaysTable(yearHolidays);
+  renderHolidayCalendar(yearHolidays, selectedHolidayYear);
+}
+
+function setHolidayYear(year) {
+  const parsed = parseInt(year, 10);
+  if (isNaN(parsed) || parsed < 2000 || parsed > 2100) return;
+  selectedHolidayYear = parsed;
+  renderHolidaysView();
+}
+
+function changeHolidayYear(delta) {
+  setHolidayYear(selectedHolidayYear + delta);
+}
 
 async function loadHolidaysTab() {
   try {
     const res = await fetch('/api/holidays').then(r => r.json());
-    stateHolidays = res;
-    
-    // Update badge count
-    const badge = document.getElementById('holidays-count-badge');
-    if (badge) {
-      badge.textContent = `${res.length} holidays`;
-    }
-    
-    renderHolidaysTable(res);
-    render2026Calendar(res);
+    stateHolidays = Array.isArray(res) ? res : [];
+    renderHolidaysView();
   } catch (err) {
     console.error("Failed to load holidays:", err);
   }
+}
+
+function escapeHtmlAttr(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function renderHolidaysTable(holidays) {
@@ -6453,26 +6585,36 @@ function renderHolidaysTable(holidays) {
   tbody.innerHTML = "";
   
   if (holidays.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No public holidays added yet.</td></tr>`;
+    const presetLabel = HOLIDAY_PRESETS_BY_YEAR[selectedHolidayYear]
+      ? `Load ${selectedHolidayYear} Preset`
+      : `Copy Fixed Holidays to ${selectedHolidayYear}`;
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="4" style="text-align: center; color: var(--text-secondary); padding: 28px 16px;">
+          <div style="margin-bottom: 10px;">No public holidays added for <strong>${selectedHolidayYear}</strong> yet.</div>
+          <button type="button" class="btn btn-secondary btn-sm btn-icon" onclick="openHolidayPresetModal()">
+            <i data-lucide="sparkles"></i> ${presetLabel}
+          </button>
+        </td>
+      </tr>`;
+    if (window.lucide) window.lucide.createIcons();
     return;
   }
   
   holidays.forEach(h => {
     const tr = document.createElement('tr');
-    
-    let dayName = "—";
-    try {
-      dayName = new Date(h.date).toLocaleDateString('en-US', { weekday: 'long' });
-    } catch(e) {}
+    const dayName = getHolidayDayName(h.date);
+    const safeDate = escapeHtmlAttr(h.date);
+    const safeName = escapeHtmlAttr(h.name);
     
     tr.innerHTML = `
-      <td><strong>${h.date}</strong></td>
+      <td><strong>${safeDate}</strong></td>
       <td>${dayName}</td>
-      <td><span class="worker-primary-name">${h.name}</span></td>
+      <td><span class="worker-primary-name">${safeName}</span></td>
       <td style="text-align: center;">
         <div class="btn-actions-grid" style="justify-content: center;">
-          <button class="btn-table-action" onclick="openHolidayModal('${h.date}', '${h.name}')" title="Edit Holiday"><i data-lucide="edit-3" style="width: 14px; height: 14px;"></i></button>
-          <button class="btn-table-action btn-table-delete" onclick="deleteHoliday('${h.date}')" title="Delete Holiday"><i data-lucide="trash-2" style="width: 14px; height: 14px;"></i></button>
+          <button class="btn-table-action" onclick="openHolidayModalByDate('${safeDate}')" title="Edit Holiday"><i data-lucide="edit-3" style="width: 14px; height: 14px;"></i></button>
+          <button class="btn-table-action btn-table-delete" onclick="deleteHoliday('${safeDate}')" title="Delete Holiday"><i data-lucide="trash-2" style="width: 14px; height: 14px;"></i></button>
         </div>
       </td>
     `;
@@ -6484,7 +6626,7 @@ function renderHolidaysTable(holidays) {
   }
 }
 
-function render2026Calendar(holidays) {
+function renderHolidayCalendar(holidays, year = selectedHolidayYear) {
   const container = document.getElementById('holiday-calendar-grid');
   if (!container) return;
   container.innerHTML = '';
@@ -6498,6 +6640,7 @@ function render2026Calendar(holidays) {
   holidays.forEach(h => {
     holidayMap[h.date] = h.name;
   });
+  const todayStr = getLocalDateString(new Date());
   
   for (let m = 0; m < 12; m++) {
     const card = document.createElement('div');
@@ -6505,7 +6648,7 @@ function render2026Calendar(holidays) {
     
     const title = document.createElement('div');
     title.className = 'month-title';
-    title.textContent = `${monthNames[m]} 2026`;
+    title.textContent = `${monthNames[m]} ${year}`;
     card.appendChild(title);
     
     const grid = document.createElement('div');
@@ -6520,8 +6663,8 @@ function render2026Calendar(holidays) {
       grid.appendChild(header);
     });
     
-    const firstDay = new Date(2026, m, 1).getDay();
-    const daysInMonth = new Date(2026, m + 1, 0).getDate();
+    const firstDay = new Date(year, m, 1).getDay();
+    const daysInMonth = new Date(year, m + 1, 0).getDate();
     
     // Empty cells before first day of month
     for (let i = 0; i < firstDay; i++) {
@@ -6536,18 +6679,27 @@ function render2026Calendar(holidays) {
       cell.className = 'day-cell active-day';
       cell.textContent = d;
       
-      const dateStr = `2026-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      const isSunday = new Date(2026, m, d).getDay() === 0;
+      const dateStr = `${year}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const isSunday = new Date(year, m, d).getDay() === 0;
       
       if (isSunday) {
         cell.classList.add('sunday');
+      }
+      if (dateStr === todayStr) {
+        cell.classList.add('today');
       }
       
       if (holidayMap[dateStr]) {
         cell.classList.add('holiday');
         cell.setAttribute('data-tooltip', holidayMap[dateStr]);
-        cell.title = holidayMap[dateStr]; // Fallback standard tooltip
+        cell.title = `${holidayMap[dateStr]} (Click to edit)`;
+      } else {
+        cell.title = `Click to add holiday on ${dateStr}`;
       }
+
+      cell.addEventListener('click', () => {
+        openHolidayModal(dateStr, holidayMap[dateStr] || '');
+      });
       
       grid.appendChild(cell);
     }
@@ -6557,18 +6709,38 @@ function render2026Calendar(holidays) {
   }
 }
 
+function render2026Calendar(holidays) {
+  renderHolidayCalendar(holidays, 2026);
+}
+
+function openHolidayModalByDate(date) {
+  const found = stateHolidays.find(h => h.date === date);
+  openHolidayModal(date, found ? found.name : '');
+}
+
 function openHolidayModal(date = '', name = '') {
   const modal = document.getElementById('holiday-modal');
   if (modal) {
     document.getElementById('holiday-form').reset();
-    if (date) {
+    const dateInput = document.getElementById('holiday-date');
+    if (date && name) {
       document.getElementById('holiday-modal-title').textContent = "Edit Public Holiday";
-      document.getElementById('holiday-date').value = date;
+      dateInput.value = date;
       document.getElementById('holiday-name').value = name;
       document.getElementById('holiday-original-date').value = date;
+    } else if (date) {
+      document.getElementById('holiday-modal-title').textContent = "Add New Public Holiday";
+      dateInput.value = date;
+      document.getElementById('holiday-original-date').value = '';
     } else {
       document.getElementById('holiday-modal-title').textContent = "Add New Public Holiday";
       document.getElementById('holiday-original-date').value = '';
+      if (dateInput._flatpickr) {
+        try {
+          dateInput._flatpickr.clear();
+          dateInput._flatpickr.jumpToDate(`${selectedHolidayYear}-01-01`);
+        } catch (e) {}
+      }
     }
     modal.classList.add('active');
   }
@@ -6578,6 +6750,124 @@ function closeHolidayModal() {
   const modal = document.getElementById('holiday-modal');
   if (modal) {
     modal.classList.remove('active');
+  }
+}
+
+function openHolidayPresetModal() {
+  const modal = document.getElementById('holiday-preset-modal');
+  const titleEl = document.getElementById('holiday-preset-title');
+  const descEl = document.getElementById('holiday-preset-desc');
+  const listEl = document.getElementById('holiday-preset-list');
+  if (!modal || !listEl) return;
+
+  const isKnownPreset = Boolean(HOLIDAY_PRESETS_BY_YEAR[selectedHolidayYear]);
+  const candidates = getPresetCandidatesForYear(selectedHolidayYear);
+  const existingDates = new Set(stateHolidays.map(h => h.date));
+
+  if (titleEl) {
+    titleEl.textContent = isKnownPreset
+      ? `Load ${selectedHolidayYear} Holiday Preset`
+      : `Copy Fixed Holidays to ${selectedHolidayYear}`;
+  }
+  if (descEl) {
+    descEl.textContent = isKnownPreset
+      ? `Select the ${selectedHolidayYear} Kerala company holidays to add. Existing dates are skipped automatically, and tentative lunar/Onam dates can be edited anytime after adding.`
+      : `Carry forward fixed-date annual holidays (Republic Day, Vishu, Independence Day, Gandhi Jayanti, Christmas) to ${selectedHolidayYear}. Variable holidays like Ramzan, Good Friday, Onam, and Mahanavami can be added manually.`;
+  }
+
+  listEl.innerHTML = '';
+  candidates.forEach((item, idx) => {
+    const exists = existingDates.has(item.date);
+    const dayName = getHolidayDayName(item.date);
+    const label = document.createElement('label');
+    label.className = `holiday-preset-item${exists ? ' already-exists' : ''}`;
+    label.innerHTML = `
+      <div class="holiday-preset-left">
+        <input type="checkbox" class="holiday-preset-checkbox" data-index="${idx}" ${exists ? 'disabled' : 'checked'}>
+        <div class="holiday-preset-info">
+          <span class="holiday-preset-name">${escapeHtmlAttr(item.name)}</span>
+          <span class="holiday-preset-meta">${item.date} • ${dayName}</span>
+          ${item.note ? `<span class="holiday-preset-note">${escapeHtmlAttr(item.note)}</span>` : ''}
+        </div>
+      </div>
+      <span class="badge ${exists ? 'badge-secondary' : 'badge-orange'}">${exists ? 'Already Added' : 'New'}</span>
+    `;
+    listEl.appendChild(label);
+  });
+
+  modal.classList.add('active');
+}
+
+function closeHolidayPresetModal() {
+  const modal = document.getElementById('holiday-preset-modal');
+  if (modal) modal.classList.remove('active');
+}
+
+function toggleAllHolidayPresets(checked) {
+  document.querySelectorAll('.holiday-preset-checkbox:not(:disabled)').forEach(cb => {
+    cb.checked = checked;
+  });
+}
+
+async function applyHolidayPreset() {
+  const candidates = getPresetCandidatesForYear(selectedHolidayYear);
+  const selected = [];
+  document.querySelectorAll('.holiday-preset-checkbox:checked').forEach(cb => {
+    const idx = parseInt(cb.getAttribute('data-index'), 10);
+    if (!isNaN(idx) && candidates[idx]) {
+      selected.push({ date: candidates[idx].date, name: candidates[idx].name });
+    }
+  });
+
+  if (selected.length === 0) {
+    TransactionManager.showStatusToast('No new holidays selected to add.', true);
+    return;
+  }
+
+  const btn = document.getElementById('btn-confirm-holiday-preset');
+  if (btn) btn.disabled = true;
+
+  try {
+    let addedCount = 0;
+    const response = await fetch('/api/holidays/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ holidays: selected, overwrite: false })
+    });
+
+    const contentType = response.headers.get('content-type') || '';
+    if (response.ok && contentType.includes('application/json')) {
+      const res = await response.json();
+      if (res.error) {
+        throw new Error(res.error);
+      }
+      addedCount = Array.isArray(res.added) ? res.added.length : selected.length;
+    } else if (response.status === 404 || !contentType.includes('application/json')) {
+      // Fallback for older running server instances before restart
+      for (const item of selected) {
+        const singleResp = await fetch('/api/holidays', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item)
+        });
+        if (!singleResp.ok) {
+          throw new Error(`HTTP ${singleResp.status} while saving ${item.date}`);
+        }
+        addedCount++;
+      }
+    } else {
+      const errBody = await response.text();
+      throw new Error(errBody || `HTTP ${response.status}`);
+    }
+
+    closeHolidayPresetModal();
+    await loadHolidaysTab();
+    TransactionManager.showStatusToast(`Added ${addedCount} holiday${addedCount === 1 ? '' : 's'} for ${selectedHolidayYear}.`);
+  } catch (err) {
+    console.error("Failed to apply holiday preset:", err);
+    TransactionManager.showStatusToast(`Failed to add holidays: ${err.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -6605,8 +6895,12 @@ async function handleHolidaySubmit(event) {
     }).then(r => r.json());
     
     if (res.date) {
+      const savedYear = parseInt(res.date.slice(0, 4), 10);
+      if (!isNaN(savedYear)) {
+        selectedHolidayYear = savedYear;
+      }
       closeHolidayModal();
-      loadHolidaysTab();
+      await loadHolidaysTab();
     } else {
       alert("Failed to save holiday");
     }
@@ -6622,7 +6916,7 @@ async function deleteHoliday(date) {
   if (!confirm(`Are you sure you want to remove the holiday on ${date}?`)) return;
   
   try {
-    const res = await fetch(`/api/holidays/${date}`, {
+    await fetch(`/api/holidays/${date}`, {
       method: 'DELETE'
     }).then(r => r.json());
     
