@@ -1,10 +1,13 @@
 """Archive the configured gate video from 08:40 to 09:10 IST, independent of attendance."""
 import json
 import logging
+import msvcrt
 import re
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,6 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "morning-recordings"
 IST = timezone(timedelta(hours=5, minutes=30))
 LOGGER = logging.getLogger("morning_recorder")
+
+
+@contextmanager
+def exclusive_run(name):
+    with (ARCHIVE / name).open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            yield False
+            return
+        yield True
 
 
 def record(camera_id, camera, deadline, folder):
@@ -50,23 +65,50 @@ def prune(folder, now):
                     directory.rmdir()
 
 
-def main():
-    ARCHIVE.mkdir(exist_ok=True)
-    logging.basicConfig(filename=ARCHIVE / "recorder.log", level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
-    prune(ARCHIVE, time.time())
+def record_window():
     now = datetime.now(IST)
     start = now.replace(hour=8, minute=40, second=0, microsecond=0)
     end = start + timedelta(minutes=30)
     if not start <= now < end or (ARCHIVE / "paused.txt").exists():
         return
-    cameras = json.loads((ROOT / "data/camera_configs.json").read_text(encoding="utf-8"))
-    LOGGER.info("Morning recording started for %d cameras", len(cameras))
-    with ThreadPoolExecutor(max_workers=max(1, len(cameras))) as pool:
-        jobs = [pool.submit(record, key, camera, end.timestamp(), ARCHIVE / start.date().isoformat())
-                for key, camera in cameras.items()]
-        for job in jobs:
-            job.result()
+    # The original scheduled task is also an interactive fallback.
+    with exclusive_run("recording.lock") as acquired:
+        if not acquired:
+            return
+        cameras = json.loads((ROOT / "data/camera_configs.json").read_text(encoding="utf-8"))
+        LOGGER.info("Morning recording started for %d cameras at %s IST (scheduled %s)",
+                    len(cameras), now.strftime("%H:%M:%S"), start.strftime("%H:%M"))
+        with ThreadPoolExecutor(max_workers=max(1, len(cameras))) as pool:
+            jobs = [pool.submit(record, key, camera, end.timestamp(), ARCHIVE / start.date().isoformat())
+                    for key, camera in cameras.items()]
+            for job in jobs:
+                job.result()
+
+
+def main():
+    ARCHIVE.mkdir(exist_ok=True)
+    logging.basicConfig(filename=ARCHIVE / "recorder.log", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if "--watch" not in sys.argv:
+        prune(ARCHIVE, time.time())
+        record_window()
+        return
+
+    with exclusive_run("watcher.lock") as acquired:
+        if not acquired:
+            return
+        LOGGER.info("Boot recorder watcher started")
+        last_pruned_day = None
+        while True:
+            try:
+                today = datetime.now(IST).date()
+                if today != last_pruned_day:
+                    prune(ARCHIVE, time.time())
+                    last_pruned_day = today
+                record_window()
+            except Exception:
+                LOGGER.exception("Morning recorder attempt failed")
+            time.sleep(5)
 
 
 if __name__ == "__main__":

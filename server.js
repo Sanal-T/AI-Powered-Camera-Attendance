@@ -6177,6 +6177,24 @@ app.post('/api/ai/query', async (req, res) => {
     // Load attendance logs for the target date
     const dailyLogs = database.getAttendanceForDate(targetDateStr) || [];
 
+    const isPresent = (status, checkIn) => ['checked-in', 'completed', 'Late Check-in', 'Early Check-out', 'half-day leave'].includes(status) || (status === 'late' && checkIn);
+    const presentList = () => {
+      const presentLogs = dailyLogs.filter(log => isPresent(log.status, log.checkIn))
+        .sort((a, b) => String(a.employeeName ?? '').localeCompare(String(b.employeeName ?? ''), 'en-IN', { sensitivity: 'base' }));
+      if (presentLogs.length === 0) return `**No employees were marked present ${dateLabel}.**`;
+
+      const names = presentLogs.map((log, index) => `${index + 1}. **${log.employeeName}** (Status: ${log.status || 'Present'})`);
+      return `**Employees present ${dateLabel} (${presentLogs.length})**\n\n` + names.join("\n");
+    };
+
+    if (/^(?:(?:which employees are|who is|who are|who's|list employees) )?present today[?!.]*$/.test(cleanQuery.replace(/\s+/g, ' '))) {
+      return res.json({
+        success: true,
+        steps: ["Checked today's attendance records.", "Sorted employees by name."],
+        response: presentList()
+      });
+    }
+
     // Check for Gemini API key (from process env or settings)
     const apiKey = process.env.GEMINI_API_KEY || (db.settings && db.settings.geminiApiKey);
     if (apiKey) {
@@ -6246,7 +6264,7 @@ Context:
 
 Instructions:
 1. Think step-by-step to compute the answer (e.g., if asked for present count yesterday or on a specific day, filter logs for that day where status is completed/checked-in/Late Check-in/etc. If asked for payroll summary, sum calculated wages/advances for all employees in the month. If asked for top performers, aggregate working hours per employee and rank them).
-2. Format your response in clean Markdown.
+2. Format your response in clean Markdown. Sort lists of employees marked present alphabetically by employee name.
 3. Be professional, friendly, and concise.
 4. Output a JSON object containing:
    - "steps": An array of strings describing your analytical/thinking steps (2-4 steps).
@@ -6320,7 +6338,6 @@ JSON Schema:
     let responseText = "";
 
     // Helper functions for statuses
-    const isPresent = (status, checkIn) => ['checked-in', 'completed', 'Late Check-in', 'Early Check-out', 'half-day leave'].includes(status) || (status === 'late' && checkIn);
     const isLeave = (status) => status === 'leave';
     const isAbsent = (status) => status === 'absent';
 
@@ -6500,15 +6517,7 @@ JSON Schema:
         "Putting it all together..."
       ];
       
-      const presentLogs = dailyLogs.filter(log => isPresent(log.status, log.checkIn));
-      const count = presentLogs.length;
-      
-      if (count === 0) {
-        responseText = `**No staff members were marked present ${dateLabel}.**` + excelSuffixText;
-      } else {
-        const listItems = presentLogs.map((log, index) => `${index + 1}. **${log.employeeName}** (Status: ${log.status || 'Present'})`);
-        responseText = `**${count} staff members were present ${dateLabel}:**\n\n` + listItems.join("\n") + excelSuffixText;
-      }
+      responseText = presentList() + excelSuffixText;
     }
     // 2. Intent: Absent / Who didn't show up
     else if (hasFuzzyKeyword(cleanQuery, absentKeywords) || cleanQuery.includes("didn't show up") || cleanQuery.includes("did not show up") || cleanQuery.includes("no show")) {

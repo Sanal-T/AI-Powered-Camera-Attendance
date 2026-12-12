@@ -1,10 +1,78 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import cctv_processor as processor
 
 from cctv_processor import CCTVStreamProcessor, _evaluate_punch_box
 
 
 class GateDirectionTest(unittest.TestCase):
+    def test_gate2_retries_sharper_face_after_regular_attempts(self):
+        camera = Mock()
+        camera.name = "Gate 2 Entry"
+        camera.threshold = .42
+        camera.tracks = {}
+        camera.next_track_id = 1
+        camera._resolve_track_identity.return_value = (None, 0.0, None)
+        camera._recognize_detection.return_value = (None, 0.0)
+        detection = dict(centroid=(500, 200), bbox=(475, 175, 525, 225),
+                         body_bbox=(460, 150, 540, 400), face_obj=object(),
+                         liveness=True, sharpness=200)
+        CCTVStreamProcessor.register_track(camera, detection, 100, None)
+        track = camera.tracks[1]
+        track["total_rec_attempts"] = 45
+        camera._recognize_detection.reset_mock()
+        CCTVStreamProcessor.update_track(camera, 1, dict(detection, sharpness=215), 100.1, None)
+        camera._recognize_detection.assert_not_called()
+        CCTVStreamProcessor.update_track(camera, 1, dict(detection, sharpness=300), 100.2, None)
+        camera._recognize_detection.assert_called_once()
+        self.assertEqual(track["clear_face_retries"], 1)
+        CCTVStreamProcessor.update_track(camera, 1, dict(detection, sharpness=300), 100.3, None)
+        camera._recognize_detection.assert_called_once()
+
+    def test_single_face_after_crossing_gap(self):
+        for name, score, reuse in (("first", .70, True), ("second", .70, False),
+                                   ("first", .338, False), (None, 0, False)):
+            with self.subTest(name=name, score=score):
+                camera = Mock(name="camera")
+                camera.name = "Gate 2 Entry"
+                camera.threshold = .42
+                camera._canonical_emp_id.side_effect = lambda emp: emp
+                camera.tracks = {132: dict(centroids=[(100, 100)], last_seen_time=100,
+                                           confirmed=True, best_emp_id="first")}
+                det = dict(centroid=(100, 100), bbox=(70, 70, 130, 130),
+                           face_obj=object() if name else None)
+                camera._recognize_detection.side_effect = lambda d: d.update(best_match=name, best_score=score)
+                CCTVStreamProcessor.update_tracker(camera, [det], None, 100.45)
+                self.assertEqual(camera.update_track.called, reuse)
+                self.assertEqual(camera.register_track.called, not reuse)
+
+    def test_paired_camera_fast_return(self):
+        for prior_gate, observed, previous_time, accept in (
+            ("gate 2", True, 100, True), ("gate 1", True, 100, False),
+            ("gate 2", False, 100, False), ("gate 2", True, 106, False),
+        ):
+            with self.subTest(prior_gate=prior_gate, observed=observed, previous_time=previous_time):
+                camera = Mock()
+                camera.name = "Gate 2 Exit"
+                camera.threshold = .42
+                camera.cooldowns = {}
+                camera.cooldown_seconds = 45
+                camera._canonical_emp_id.return_value = "first"
+                camera.tracks = {225: dict(best_emp_id="first", best_confidence=.7,
+                                           bboxes=[(10, 10, 50, 50)], crossing_time=105,
+                                           observed_crossing=observed, crossing_direction="exit")}
+                with patch.dict(processor._GLOBAL_LAST_EVENTS, {"first": ("entry", previous_time, prior_gate)}, clear=True), \
+                     patch.dict(processor._GLOBAL_EVENT_COOLDOWNS, clear=True), \
+                     patch.object(processor.time, "time", return_value=110), \
+                     patch.object(processor, "get_employee_attendance_state", return_value="in"), \
+                     patch.object(processor.threading, "Thread") as worker:
+                    CCTVStreamProcessor.confirm_attendance_event(camera, 225, None)
+                    self.assertEqual(worker.called, accept)
+                    if accept:
+                        args = worker.call_args.kwargs["args"]
+                        self.assertEqual((args[3], args[4], args[7]), (105, "first", "exit"))
+
     def test_gate_1_person_can_approach_from_outside_corridor(self):
         paths = {
             "gate 1 entry": [(200, 600), (480, 700), (510, 900)],

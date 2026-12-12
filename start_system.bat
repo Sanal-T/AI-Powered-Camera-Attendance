@@ -39,4 +39,7 @@ if %errorlevel% neq 0 (
     echo [%date% %time%] Node Server is already active on port 3000. Skipping launch. >> "D:\Whatsapp Attendance Tracking\boot_startup.log"
 )
 
+:: The recording window must run before a Windows user signs in.
+start "" /b "%PYTHON_DIR%\pythonw.exe" "scripts\morning_recorder.py" --watch
+
 echo [%date% %time%] Boot initialization complete. Services are actively monitoring. >> "D:\Whatsapp Attendance Tracking\boot_startup.log"

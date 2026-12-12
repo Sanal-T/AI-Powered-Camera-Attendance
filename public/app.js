@@ -8722,7 +8722,7 @@ function injectChatbot() {
       </div>
     </div>
     <div class="chatbot-suggestions" id="chatbot-suggestions">
-      <button class="suggestion-chip" onclick="sendSuggestion('Who is present today?')">Present today?</button>
+      <button class="suggestion-chip" onclick="sendSuggestion('Which employees are present today?')">Present today?</button>
       <button class="suggestion-chip" onclick="sendSuggestion('Who is absent today?')">Who's absent?</button>
       <button class="suggestion-chip" onclick="sendSuggestion('Who came late today?')">Late today?</button>
       <button class="suggestion-chip" onclick="sendSuggestion('Payroll summary this month')">Payroll this month</button>
@@ -8834,6 +8834,32 @@ window.handleChatKeypress = function(e) {
   }
 };
 
+async function requestChatResponse(text, history) {
+  const query = text.toLowerCase().trim().replace(/\s+/g, ' ');
+  if (/^(?:(?:which employees are|who is|who are|who['’]s|list employees) )?present today[?!.]*$/.test(query)) {
+    const result = await fetch('/api/attendance');
+    if (!result.ok) throw new Error("Couldn't load today's attendance.");
+    const rows = await result.json();
+    const names = rows.filter(isPresentAttendanceRow)
+      .map(row => row.employeeName?.trim())
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b, 'en-IN', { sensitivity: 'base' }));
+
+    return {
+      success: true,
+      response: names.length
+        ? `**Employees present today (${names.length})**\n\n${names.map(name => '- ' + escapeHtml(name)).join('\n')}`
+        : '**No employees were marked present today.**'
+    };
+  }
+
+  return fetch('/api/ai/query', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: text, history })
+  }).then(result => result.json());
+}
+
 window.sendChatMessage = async function() {
   const input = document.getElementById('chatbot-input');
   if (!input) return;
@@ -8868,11 +8894,7 @@ window.sendChatMessage = async function() {
   msgs.scrollTop = msgs.scrollHeight;
   
   try {
-    const resp = await fetch('/api/ai/query', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: text, history: window.chatbotHistory.slice(-10) })
-    }).then(r => r.json());
+    const resp = await requestChatResponse(text, window.chatbotHistory.slice(-10));
     
     if (resp && resp.success) {
       const steps = resp.steps || [];

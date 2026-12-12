@@ -42,7 +42,7 @@ pending_correlations_lock = threading.Lock()
 _GLOBAL_EVENT_LOCK = threading.Lock()
 _GLOBAL_EVENT_COOLDOWNS = {}  # { (emp_id, resolved_event): timestamp }
 _GLOBAL_COOLDOWN_SECONDS = 45.0
-_GLOBAL_LAST_EVENTS = {}  # { canon_emp_id: (event_type, crossing_timestamp) }
+_GLOBAL_LAST_EVENTS = {}  # Employee -> (direction, crossing timestamp, verified gate name)
 _GLOBAL_OPPOSITE_GRACE_SECONDS = 15.0
 
 _CUSTOM_FACE_MAPPINGS = {
@@ -1090,8 +1090,9 @@ class CCTVStreamProcessor(threading.Thread):
                         except Exception as reload_err:
                             logger.error(f"[{self.name}] Failed to reload embeddings: {reload_err}")
 
-                    # Strict FPS pacing: up to 10 FPS with active tracks/people (100ms), ~3 FPS when empty (330ms)
-                    min_interval = 0.10 if (len(self.tracks) > 0 or getattr(self, '_had_active_pose', False)) else 0.33
+                    active = bool(self.tracks or getattr(self, "_had_active_pose", False))
+                    active_fps = 15 if self.name.lower() in ("gate 2 entry", "gate 2 exit") else 10
+                    min_interval = 1.0 / active_fps if active else 0.33
                     now_t = time.time()
                     elapsed = now_t - getattr(self, "_last_infer_t", 0.0)
                     if elapsed < min_interval:
@@ -1435,14 +1436,15 @@ class CCTVStreamProcessor(threading.Thread):
             body_bbox = [x1_s - face_h, y1_s, x2_s + face_h, feet_point[1]]
 
         liveness = False
+        sharpness = 0.0
         is_topdown = any(n in self.name.lower() for n in ['gate 1', 'gate 3'])
         liveness_thresh = 80.0 if is_topdown else 150.0
         if x2_s > x1_s and y2_s > y1_s:
             face_crop = frame[max(0, y1_s):min(h, y2_s), max(0, x1_s):min(w, x2_s)]
             if face_crop.size > 0:
                 gray_crop = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
-                if cv2.Laplacian(gray_crop, cv2.CV_64F).var() > liveness_thresh:
-                    liveness = True
+                sharpness = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
+                liveness = sharpness > liveness_thresh
 
         return {
             "bbox": bbox_scaled,
@@ -1459,6 +1461,7 @@ class CCTVStreamProcessor(threading.Thread):
             "best_match": None,
             "best_score": 0.0,
             "liveness": liveness,
+            "sharpness": sharpness,
             "roi_ignored": False,
             "face_obj": face_obj,
             "enhanced_frame": enhanced_frame,
@@ -1625,7 +1628,11 @@ class CCTVStreamProcessor(threading.Thread):
 
         # Sequential per-person pre-recognition when multiple people/tracks are active
         # so every face is identified one after the other and Hungarian never swaps identities.
-        if len(detections) >= 2 or (len(detections) >= 1 and len(self.tracks) >= 2):
+        recheck_identity = any(
+            track.get("best_emp_id") and now - track["last_seen_time"] > 0.4
+            for track in self.tracks.values()
+        )
+        if len(detections) >= 2 or (detections and (len(self.tracks) >= 2 or recheck_identity)):
             for det in detections:
                 if det.get("face_obj") is not None:
                     self._recognize_detection(det)
@@ -1672,6 +1679,9 @@ class CCTVStreamProcessor(threading.Thread):
                     max_gap = 4.5 if track_emp else 1.2
                     # Forbid attaching to stale tracks (especially anonymous tracks that may belong to someone else)
                     if dt > max_gap:
+                        cost_matrix[d_idx, t_idx] = 1e6
+                    elif self.tracks[tid].get("confirmed") and track_canon and dt > 0.4 and det_canon != track_canon:
+                        # A finished punch must not absorb another entrant after an occlusion.
                         cost_matrix[d_idx, t_idx] = 1e6
                     elif track_canon and det_canon and track_canon != det_canon:
                         # Strictly prevent Person B's face from attaching to Person A's track
@@ -1850,6 +1860,8 @@ class CCTVStreamProcessor(threading.Thread):
             "best_frame": frame.copy() if frame is not None else None,
             "best_bbox": det["bbox"],
             "review_face": (frame.copy(), det["bbox"], area, det.get("body_bbox"), now) if face_obj is not None and det["liveness"] and frame is not None else None,
+            "review_face_sharpness": det.get("sharpness", 0.0),
+            "attempted_face_sharpness": det.get("sharpness", 0.0) if w_box >= 22 and h_box >= 22 else 0.0,
             "best_body_bbox": det.get("body_bbox"),
             "best_recognized_frame": frame.copy() if (best_match and best_score >= self.threshold and frame is not None) else None,
             "best_recognized_bbox": det["bbox"] if (best_match and best_score >= self.threshold) else None,
@@ -2080,6 +2092,7 @@ class CCTVStreamProcessor(threading.Thread):
                 return
             track["crossed"] = True
             track["crossing_time"] = time.time()
+            track["observed_crossing"] = False
             track["crossing_point"] = crossing_point
             track["crossing_direction"] = crossing_dir
             logger.info(f"[{self.name}] [Fallback Path] Confirmed motion: {crossing_dir} (y_start={y_start:.0f} -> y_end={y_end:.0f}, leg_y={leg_y_end:.0f})")
@@ -2216,9 +2229,15 @@ class CCTVStreamProcessor(threading.Thread):
         best_match = None
         best_score = 0.0
         review_face = track.get("review_face")
+        gate2 = self.name.lower() in ("gate 2 entry", "gate 2 exit")
+        sharpness = det.get("sharpness", 0.0)
+        better_review = review_face is None or area > review_face[2]
+        if gate2 and review_face is not None:
+            better_review = sharpness * area ** 0.5 > track.get("review_face_sharpness", 0.0) * review_face[2] ** 0.5
         if (face_obj is not None and det["liveness"] and frame is not None
-                and (review_face is None or area > review_face[2])):
+                and better_review):
             track["review_face"] = (frame.copy(), det["bbox"], area, det.get("body_bbox"), now)
+            track["review_face_sharpness"] = sharpness
         
         if face_obj is not None:
             track["rec_attempts"] = track.get("rec_attempts", 0)
@@ -2245,11 +2264,20 @@ class CCTVStreamProcessor(threading.Thread):
             small_face_ok = (not is_small_face) or (track["rec_attempts"] < 6) or (track["frames_active"] % 3 == 0)
             stagnant_throttle = (not is_unidentified) or (track["rec_attempts"] < 10) or is_closer_unidentified or (track["frames_active"] % 4 == 0)
             should_recognize = (within_cap and small_face_ok and stagnant_throttle and w_box >= 22 and h_box >= 22 and (is_unidentified or is_clearer_view))
+            best_sharpness = track.get("attempted_face_sharpness", 0.0)
+            # Reserve a few attempts for a sharper view after the regular attempts run out.
+            retry_clear_face = (
+                gate2 and is_unidentified and not is_small_face and det["liveness"]
+                and sharpness > best_sharpness * 1.15 and track.get("clear_face_retries", 0) < 4
+            )
+            if retry_clear_face and not should_recognize:
+                track["clear_face_retries"] = track.get("clear_face_retries", 0) + 1
             
-            if should_recognize:
+            if should_recognize or retry_clear_face:
                 track["rec_attempts"] += 1
                 track["total_rec_attempts"] += 1
                 track["best_attempted_area"] = max(best_attempted_area, curr_area)
+                track["attempted_face_sharpness"] = max(best_sharpness, sharpness)
                 logger.info(f"[{self.name}] [Update Track] Track {tid} (frame {track['frames_active']}): Running recognition. bbox size: {w_box}x{h_box}")
                 best_match, best_score = self._recognize_detection(det)
                 if best_match:
@@ -2464,6 +2492,7 @@ class CCTVStreamProcessor(threading.Thread):
                     track["crossed"] = True
                     track["crossing_time"] = now
                     track["crossing_point"] = crossing_point
+                    track["observed_crossing"] = True
                     track["crossing_direction"] = crossing_dir
                     logger.info(f"[{self.name}] [Path Track] Verified crossing at {crossing_point} for track {tid} with direction: {crossing_dir}")
                     # Update best frame/bbox if no recognized or real-face frame was captured yet
@@ -2573,11 +2602,17 @@ class CCTVStreamProcessor(threading.Thread):
                 return
 
             crossing_ts = track.get("crossing_time") or now
+            gate, _, role = self.name.lower().rpartition(" ")
+            verified_gate = gate if (
+                track.get("observed_crossing") and gate in ("gate 1", "gate 2")
+                and role == resolved_event
+            ) else None
             with _GLOBAL_EVENT_LOCK:
                 last_ev = _GLOBAL_LAST_EVENTS.get(canon_emp_id)
                 if last_ev is not None:
-                    prev_type, prev_ts = last_ev
-                    if prev_type != resolved_event and (
+                    prev_type, prev_ts, prev_gate = last_ev
+                    verified_return = verified_gate and verified_gate == prev_gate and crossing_ts > prev_ts
+                    if prev_type != resolved_event and not verified_return and (
                         abs(now - prev_ts) < _GLOBAL_OPPOSITE_GRACE_SECONDS
                         or abs(crossing_ts - prev_ts) < _GLOBAL_OPPOSITE_GRACE_SECONDS
                     ):
@@ -2592,7 +2627,7 @@ class CCTVStreamProcessor(threading.Thread):
                     logger.info(f"[{self.name}] Cross-camera cooldown active for {emp_id} ({resolved_event}, {now - last_global:.1f}s ago). Skipping duplicate.")
                     return
                 _GLOBAL_EVENT_COOLDOWNS[global_key] = now
-                _GLOBAL_LAST_EVENTS[canon_emp_id] = (resolved_event, max(now, crossing_ts))
+                _GLOBAL_LAST_EVENTS[canon_emp_id] = (resolved_event, crossing_ts, verified_gate)
 
             self.cooldowns[cooldown_key] = now
 
