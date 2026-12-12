@@ -2096,6 +2096,8 @@ class Database {
 
   // Auto-close active check-ins at 10:30 PM local time and catch up any missed previous days
   autoCloseOutstandingShifts(options = {}) {
+    // The next sweep retries after imports and pending file writes finish.
+    if (this.isBatching || this.isSaving) return 0;
     const db = this.read();
     const todayStr = getLocalDateString();
     const includeDate = options && options.includeDate ? String(options.includeDate) : null;
@@ -2104,16 +2106,16 @@ class Database {
       if (!log || !log.date) return false;
       const inWindow = includeDate ? (log.date < todayStr || log.date <= includeDate) : (log.date < todayStr);
       if (!inWindow) return false;
-      if (log.status === 'absent' || log.status === 'leave') return false;
-      if (log.status === 'late' && !log.scannedCheckIn && !log.checkIn) return false;
+      if (log.isManualOverride || log.status === 'absent' || log.status === 'leave') return false;
+      if (!Number.isFinite(Date.parse(log.checkIn)) || log.checkOut) return false;
 
       const punches = Array.isArray(log.punches)
         ? [...log.punches].sort((a, b) => new Date(a.time) - new Date(b.time))
         : [];
-      if (punches.length > 0) {
-        return punches[punches.length - 1].type === 'in';
-      }
-      return Boolean(log.checkIn && !log.checkOut);
+      const last = punches.at(-1) || { type: 'in', time: log.checkIn };
+      if (last.type !== 'in' || getLocalDateString(last.time) !== log.date) return false;
+      // A shift started after today's cutoff is still in progress.
+      return log.date < todayStr || Date.parse(last.time) <= Date.parse(`${log.date}T22:30:00`);
     };
 
     const pendingLogs = (db.attendance || []).filter(isStillCheckedIn);
@@ -2133,14 +2135,17 @@ class Database {
           checkoutMs = checkInMs;
         }
       }
+      for (const punch of log.punches || []) {
+        if (punch.type === 'in' && Date.parse(punch.time) > checkoutMs) checkoutMs = Date.parse(punch.time);
+      }
       const autoCheckoutTimestamp = new Date(checkoutMs).toISOString();
 
-      const index = db.attendance.findIndex(a => a.id === log.id);
+      const index = db.attendance.indexOf(log);
       if (index < 0) return;
 
       try {
         const existingRecord = db.attendance[index];
-        const punches = Array.isArray(existingRecord.punches) ? [...existingRecord.punches] : [];
+        const punches = (existingRecord.punches || []).filter(p => p.source !== 'Auto');
         if (punches.length === 0 && existingRecord.checkIn) {
           punches.push({
             time: existingRecord.checkIn,

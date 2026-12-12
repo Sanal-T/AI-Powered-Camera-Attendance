@@ -9,6 +9,21 @@ const DAY = 24 * 60 * MINUTE;
 const IST_OFFSET = 330 * MINUTE;
 const clock = (date, minutes) => Date.parse(date + 'T00:00:00+05:30') + minutes * MINUTE;
 
+function isAutoCheckout(punch) {
+  return punch.type === 'out' && (punch.source === 'Auto' ||
+    /Auto Check-Out|System Auto-Checkout/i.test(punch.messageText || ''));
+}
+
+function canRecordLaterExit(record, at) {
+  if (!record?.checkIn || record.isManualOverride || !(Date.parse(record.checkIn) < at)) return false;
+  const real = (record.punches || []).filter(punch => !isAutoCheckout(punch));
+  const last = real.reduce((latest, p) => !latest || Date.parse(p.time) >= Date.parse(latest.time) ? p : latest, null);
+  if (!record.autoCheckedOut && record.checkOut && !(at >= Date.parse(record.checkOut) + 45_000)) return false;
+  if (!last) return !record.checkOut || !!record.autoCheckedOut;
+  if (last.type === 'in') return Date.parse(last.time) < at;
+  return last.type === 'out' && last.source === 'CCTV' && at >= Date.parse(last.time) + 45_000;
+}
+
 function candidate(record, employee, date, direction, at) {
   if (employee.status !== 'active' || record?.isManualOverride ||
       /^(leave|holiday|week off|weekly off)$/i.test(record?.status || '')) return false;
@@ -19,14 +34,7 @@ function candidate(record, employee, date, direction, at) {
     return !record?.checkIn || Date.parse(record.checkIn) >= clock(date, 9 * 60);
   }
 
-  if (!record?.checkIn || Date.parse(record.checkIn) >= at) return false;
-  const realPunches = (record.punches || []).filter(punch => punch.source !== 'Auto' &&
-    !/Auto Check-Out|System Auto-Checkout/i.test(punch.messageText || ''));
-  if (!realPunches.length) {
-    return !record.checkOut || (record.autoCheckedOut && Date.parse(record.checkOut) >= clock(date, 22 * 60 + 30));
-  }
-  const last = realPunches.reduce((latest, punch) => Date.parse(punch.time) > Date.parse(latest.time) ? punch : latest);
-  return last.type === 'in' && Date.parse(last.time) < at;
+  return direction === 'exit' && canRecordLaterExit(record, at);
 }
 
 function mediaFile(url, folder, extension) {
@@ -86,8 +94,9 @@ function startAttendanceRecheck({ database, resolveEmployeeFromFaceId, onResolve
       let punches = [...(updated.punches || [])];
       const type = event.eventType === 'entry' ? 'in' : 'out';
       if (type === 'out') {
-        punches = punches.filter(punch => punch.source !== 'Auto' &&
-          !/Auto Check-Out|System Auto-Checkout/i.test(punch.messageText || ''));
+        punches = punches.filter(punch => !isAutoCheckout(punch));
+        // ensurePunches rebuilds a missing OUT from this field on save.
+        updated.checkOut = event.timestamp;
         updated.autoCheckedOut = false;
         updated.messageText = (updated.messageText || '').replace(/\s*\|?\s*\[Auto Check-Out: 10:30 PM\]/g, '');
       } else {
@@ -172,4 +181,4 @@ function startAttendanceRecheck({ database, resolveEmployeeFromFaceId, onResolve
   setInterval(sweep, MINUTE).unref();
 }
 
-module.exports = { startAttendanceRecheck, candidate, runWorker };
+module.exports = { startAttendanceRecheck, candidate, runWorker, canRecordLaterExit, isAutoCheckout };
