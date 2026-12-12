@@ -21,7 +21,7 @@ const http = require('http');
 const socketIo = require('socket.io');
 const XLSX = require('xlsx');
 const database = require('./database');
-const { startAttendanceRecheck } = require('./attendance_recheck');
+const { startAttendanceRecheck, canRecordLaterExit, isAutoCheckout } = require('./attendance_recheck');
 const whatsapp = require('./whatsapp');
 const bcrypt = require('bcryptjs');
 
@@ -3780,7 +3780,8 @@ app.post('/api/face/cctv-event', async (req, res) => {
         message: `${employee.name} is already checked in.`
       });
     }
-    if (newPunchType === 'out' && isCurrentlyCheckedOut) {
+    if (newPunchType === 'out' && isCurrentlyCheckedOut &&
+        !(cameraRole === 'exit' && Number(confidence) >= 0.42 && canRecordLaterExit(existingAttendance, now.getTime()))) {
       console.log(`[CCTV Event] Ignoring duplicate check-out for ${employee.name} — already checked out (awaiting check-in).`);
       return res.json({
         success: false,
@@ -3789,6 +3790,9 @@ app.post('/api/face/cctv-event', async (req, res) => {
       });
     }
     
+    if (newPunchType === 'out' && existingAttendance?.autoCheckedOut) {
+      punches = punches.filter(p => !isAutoCheckout(p));
+    }
     // Add the new punch
     punches.push({
       time: timestamp,
@@ -3865,6 +3869,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
       facialRecognitionMatch: true,
       matchConfidence: confidence,
       punches: uniquePunches,
+      autoCheckedOut: false,
       checkIn: finalCheckIn,
       checkOut: finalCheckOut,
       lunchOut: finalLunchOut,
@@ -6904,22 +6909,17 @@ server.listen(PORT, () => {
   }
 
   // Run 10:30 PM auto-checkout (all active check-ins for today) plus rollover catch-up for prior dates
-  let lastEodCloseoutDate = null;
   let lastRolloverSweepDate = null;
   const runAutoCloseoutSweep = (label) => {
     try {
       const now = new Date();
       const todayStr = getLocalDateString(now);
       const isEndOfDayCutoff = (now.getHours() > 22 || (now.getHours() === 22 && now.getMinutes() >= 30));
-      const shouldRunEod = isEndOfDayCutoff && lastEodCloseoutDate !== todayStr;
       const shouldCatchUpRollover = lastRolloverSweepDate !== todayStr;
-
-      if (!shouldRunEod && !shouldCatchUpRollover) return;
-
+      // WhatsApp history and camera retries can arrive after startup or the cutoff.
       const closed = database.autoCloseOutstandingShifts(
-        shouldRunEod ? { includeDate: todayStr } : {}
+        isEndOfDayCutoff ? { includeDate: todayStr } : {}
       );
-      if (shouldRunEod) lastEodCloseoutDate = todayStr;
       if (shouldCatchUpRollover) {
         lastRolloverSweepDate = todayStr;
         const pruneRes = database.pruneCameraEventsToRecentDays(3);

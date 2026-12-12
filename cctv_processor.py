@@ -2581,13 +2581,12 @@ class CCTVStreamProcessor(threading.Thread):
             logger.warning(f"[{self.name}] [Role Guard] Refused '{resolved_event}' event on '{self._get_camera_role()}'-only camera (track {tid}).")
             return
 
-        if emp_id != 'unknown' and resolved_event in ("entry", "exit"):
+        # A missed return can leave an earlier OUT on file. Forward later verified
+        # exits with their clips so the server can compare actual crossing times.
+        if emp_id != 'unknown' and resolved_event == "entry":
             att_state = get_employee_attendance_state(emp_id, getattr(self, "data_json_path", None))
-            if resolved_event == "entry" and att_state == "in":
+            if att_state == "in":
                 logger.info(f"[{self.name}] [Attendance State] Skipping duplicate check-in for {emp_id} -- already checked in (awaiting check-out).")
-                return
-            if resolved_event == "exit" and att_state == "out":
-                logger.info(f"[{self.name}] [Attendance State] Skipping duplicate check-out for {emp_id} -- already checked out (awaiting check-in).")
                 return
 
         # Cooldown check (only for recognized employees).
