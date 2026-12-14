@@ -7,6 +7,21 @@ from cctv_processor import CCTVStreamProcessor, _evaluate_punch_box
 
 
 class GateDirectionTest(unittest.TestCase):
+    def test_gate2_waiting_people_and_foreground_overlap(self):
+        for feet, chest, pose, expected in (
+            ([680, 680, 680, 987], [310, 310, 310, 470], True, False),
+            ([680, 680, 925, 930], [310, 310, 470, 471], True, False),
+            ([680, 800, 930], [310, 311, 312], True, False),
+            ([680, 800, 930], [310, 360, 410], False, False),
+            ([680, 680, 800, 930], [310, 310, 360, 410], True, True),
+        ):
+            poses = [(i / 10, (500, y), chest[i]) for i, y in enumerate(feet)]
+            track = dict(current_pose_body=pose, approach_poses=poses, has_real_face=True)
+            for fallback in (False, True):
+                accepted, _ = _evaluate_punch_box("gate 2 entry", 1000, 1000,
+                    poses[-1][1], track=track, is_fallback=fallback)
+                self.assertEqual(accepted, expected)
+
     def test_gate2_retries_sharper_face_after_regular_attempts(self):
         camera = Mock()
         camera.name = "Gate 2 Entry"
@@ -39,7 +54,7 @@ class GateDirectionTest(unittest.TestCase):
                 camera.threshold = .42
                 camera._canonical_emp_id.side_effect = lambda emp: emp
                 camera.tracks = {132: dict(centroids=[(100, 100)], last_seen_time=100,
-                                           confirmed=True, best_emp_id="first")}
+                                           confirmed=name is not None, best_emp_id="first")}
                 det = dict(centroid=(100, 100), bbox=(70, 70, 130, 130),
                            face_obj=object() if name else None)
                 camera._recognize_detection.side_effect = lambda d: d.update(best_match=name, best_score=score)
@@ -115,6 +130,10 @@ class GateDirectionTest(unittest.TestCase):
                         foot = (target[0] + dx, target[1])
                         track = dict(leg_x_start=x + dx, leg_y_start=y, has_real_face=True,
                                      frames_active=5, best_emp_id="test", best_confidence=0.9)
+                        if name == "gate 2 entry":
+                            track.update(current_pose_body=True, approach_poses=[
+                                (0, source, 320), (.1, (500, (y + foot[1]) / 2), 360),
+                                (.2, foot, 400)])
                         for _ in range(3):
                             if name == "gate 2 exit":
                                 accepted, _ = CCTVStreamProcessor._evaluate_gate2_exit(

@@ -322,7 +322,6 @@ _CAMERA_PUNCH_BOXES = {
         "track_flag": "in_entry_box",
         "require_real_face": True,
         "feet_line_cross": True,
-        "use_recent_approach": True,
         "occluded_entry_fallback": True,
         "corridor_x_range": (0.22, 0.70),
         "start_x_range": (0.28, 0.72),
@@ -330,8 +329,7 @@ _CAMERA_PUNCH_BOXES = {
         "start_line_margin_frac": 0.015,
         "min_drop_frac": 0.05,
         "min_arrow_cos": 0.30,
-        "allow_bottom_exit_fallback": True,
-        "remember_transit": True,
+        "require_pose_approach": True,
     },
     "gate 3 entry": {
         "label": "GATE 3 ENTRY PUNCH BOX",
@@ -413,6 +411,27 @@ def _arrow_alignment(arrow_norm, w, h, mvx, mvy):
     return cos_align, proj
 
 
+def _gate2_approach(track, w, h, cfg):
+    """Require measured progress on both sides of an intermediate pose."""
+    poses = track.get("approach_poses", [])
+    if not track.get("current_pose_body") or len(poses) < 3:
+        return None
+    _, (_, feet), chest = poses[-1]
+    # A single jump to a foreground person's legs cannot establish an approach.
+    left, right = cfg["start_x_range"]
+    for i in range(len(poses) - 3, -1, -1):
+        _, (x, start), start_chest = poses[i]
+        if not w * left <= x <= w * right:
+            continue
+        if start > _line_y_at_x(cfg["line_norm"], w, h, x) - h * 0.01:
+            continue
+        if feet - start < h * cfg["min_drop_frac"] or chest - start_chest < h * 0.02:
+            continue
+        if any(start + h * 0.015 <= y <= feet - h * 0.015 for _, (_, y), _ in poses[i+1:-1]):
+            return x, start
+    return None
+
+
 def _evaluate_directional_line_cross(cfg, w, h, curr_leg, body_bbox=None, track=None, is_fallback=False):
     """Evaluate directional red-line crossing for chest_line_cross (Gate 1 Exit) or feet_line_cross (Gate 2 Entry)."""
     if (cfg.get("require_real_face") and track is not None and not track.get("has_real_face", False)) or track is None:
@@ -433,6 +452,11 @@ def _evaluate_directional_line_cross(cfg, w, h, curr_leg, body_bbox=None, track=
         sy = float(track.get("leg_y_start", py))
         smin_x, smax_x = cfg.get("start_x_range", cfg.get("corridor_x_range", (0.26, 0.72)))
         max_sy = h * cfg.get("max_start_y_frac", 0.875)
+        if cfg.get("require_pose_approach"):
+            approach = _gate2_approach(track, w, h, cfg)
+            if approach is None:
+                return False, cfg
+            sx, sy = approach
         if cfg.get("use_recent_approach"):
             # A track can first appear outside the walkway or pause before reaching it.
             for ax, ay in reversed(track.get("leg_centroids", ())):
@@ -517,7 +541,10 @@ def _evaluate_directional_line_cross(cfg, w, h, curr_leg, body_bbox=None, track=
             track[cfg["track_flag"]] = True
             return True, cfg
 
-    if py < float(track.get("track_max_leg_y", py)) - h * 0.04 and not cfg.get("chest_line_cross"):
+    peak = track.get("track_max_leg_y", py)
+    if cfg.get("require_pose_approach"):
+        peak = max(point[1] for _, point, _ in track["approach_poses"])
+    if py < float(peak) - h * 0.04 and not cfg.get("chest_line_cross"):
         return False, cfg
     triggered = bool(in_corridor and started_above and dir_ok and crossed)
     if triggered:
@@ -1680,8 +1707,8 @@ class CCTVStreamProcessor(threading.Thread):
                     # Forbid attaching to stale tracks (especially anonymous tracks that may belong to someone else)
                     if dt > max_gap:
                         cost_matrix[d_idx, t_idx] = 1e6
-                    elif self.tracks[tid].get("confirmed") and track_canon and dt > 0.4 and det_canon != track_canon:
-                        # A finished punch must not absorb another entrant after an occlusion.
+                    elif (prefer_head_position or self.tracks[tid].get("confirmed")) and track_canon and dt > 0.4 and det_canon != track_canon:
+                        # Gate 2 overlaps can transfer a waiting person's identity even before a punch.
                         cost_matrix[d_idx, t_idx] = 1e6
                     elif track_canon and det_canon and track_canon != det_canon:
                         # Strictly prevent Person B's face from attaching to Person A's track
@@ -1825,6 +1852,7 @@ class CCTVStreamProcessor(threading.Thread):
             "current_head": curr_head,
             "current_chest": curr_chest,
             "current_pose_body": det.get("pose_body", False),
+            "approach_poses": [(now, curr_leg, curr_chest[1])] if det.get("pose_body") else [],
             "current_leg": curr_leg,
             "chest_x_start": curr_chest[0],
             "chest_y_start": curr_chest[1],
@@ -2147,6 +2175,12 @@ class CCTVStreamProcessor(threading.Thread):
         track["current_head"] = curr_head
         track["current_chest"] = curr_chest
         track["current_pose_body"] = det.get("pose_body", False)
+        if self.name.lower() == "gate 2 entry" and track["current_pose_body"]:
+            poses = track["approach_poses"]
+            if poses and now - poses[-1][0] > 0.4:
+                poses.clear()
+            poses.append((now, curr_leg, curr_chest[1]))
+            del poses[:-25]
         track["current_leg"] = curr_leg
         track["track_min_leg_y"] = min(track.get("track_min_leg_y", curr_leg[1]), curr_leg[1])
         track["track_max_leg_y"] = max(track.get("track_max_leg_y", curr_leg[1]), curr_leg[1])
