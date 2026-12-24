@@ -527,8 +527,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 
 
-  // Load initial REST API datasets
-  await loadDatabaseCore();
+  // Start the visitor list alongside the employee directory and settings.
+  const coreLoad = loadDatabaseCore();
+  if (currentPage !== 'unknown') await coreLoad;
   
   // Sync chart options and toggle icons for the current theme on boot
   updateThemeIcon(isLight);
@@ -561,7 +562,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     await Promise.all([refreshCameraEvents(), loadCctvCameras()]);
     initWebcamList();
   } else if (currentPage === 'unknown') {
-    await refreshUnknownDetections();
+    await Promise.all([refreshUnknownDetections(), coreLoad]);
   } else if (currentPage === 'sites') {
     renderSitesTable();
     await checkUndoStatus();
@@ -2110,7 +2111,8 @@ async function handleDeleteUnknown(id) {
   }
 }
 
-window.openAssignModal = function(detectionId) {
+window.openAssignModal = async function(detectionId) {
+  if (!state.employees.length) await loadDatabaseCore();
   let modal = document.getElementById('assign-face-modal');
   if (!modal) {
     modal = document.createElement('div');
@@ -2126,7 +2128,7 @@ window.openAssignModal = function(detectionId) {
           <button class="btn-close" onclick="closeAssignModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer; color: var(--text-secondary);">&times;</button>
         </div>
         <div class="modal-body" style="padding: 20px; display: flex; flex-direction: column; gap: 16px;">
-          <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0;">
+          <p id="assign-face-description" style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0;">
             Select the employee this face belongs to. The raw CCTV face crop will be added to their training folder and the model will retrain.
           </p>
           <input type="hidden" id="assign-det-id">
@@ -2175,7 +2177,16 @@ window.openAssignModal = function(detectionId) {
   const checkbox = document.getElementById('assign-register-attendance');
   const typeSelect = document.getElementById('assign-event-type');
   const typeGroup = document.getElementById('assign-event-type-group');
-  if (checkbox) checkbox.checked = true;
+  const detection = (window.loadedUnknownDetections || []).find(d => d.id === detectionId);
+  const hasCrop = Boolean(detection?.rawFaceUrl);
+  if (checkbox) {
+    checkbox.checked = true;
+    checkbox.disabled = !hasCrop;
+  }
+  document.getElementById('assign-face-description').textContent = hasCrop
+    ? 'Select the employee this face belongs to. The face crop will be added to their training folder.'
+    : 'Review the video and select the employee to record attendance at the original crossing time.';
+  document.getElementById('btn-submit-assign').textContent = hasCrop ? 'Train & Save' : 'Save Attendance';
   if (typeSelect) typeSelect.value = 'auto';
   if (typeGroup) typeGroup.style.display = 'flex';
 
@@ -2224,6 +2235,7 @@ window.submitAssignFace = async function() {
   }
 
   submitBtn.disabled = true;
+  const originalLabel = submitBtn.textContent;
   submitBtn.textContent = 'Saving...';
 
   try {
@@ -2238,6 +2250,7 @@ window.submitAssignFace = async function() {
       throw new Error(errData.error || `Server error (${resp.status})`);
     }
 
+    const result = await resp.json();
     // Close modal instantly
     closeAssignModal();
 
@@ -2251,14 +2264,14 @@ window.submitAssignFace = async function() {
     const countEl = document.querySelector('#unknown-toolbar span[style*="text-tertiary"]');
     if (countEl) countEl.textContent = `${window._unknownTotalCount} visitor logs`;
 
-    TransactionManager.showStatusToast("Face assigned! Model retraining in background...");
+    TransactionManager.showStatusToast(result.message);
 
   } catch (err) {
     console.error('Failed to assign face:', err);
     TransactionManager.showStatusToast(`Error: ${err.message}`, true);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Train & Save';
+    submitBtn.textContent = originalLabel;
   }
 };
 

@@ -2556,6 +2556,7 @@ app.get('/api/face/health', async (req, res) => {
 // Resolve face ID (folder name) to employee database record
 function resolveEmployeeFromFaceId(faceId, employees) {
   if (!faceId || !employees) return null;
+  faceId = String(faceId).replace(/(__cctv(?:_\d+)?|__proto_\d+)$/i, '');
 
   // 1. Direct ID match
   let employee = employees.find(e => e.id === faceId);
@@ -3183,13 +3184,10 @@ app.post('/api/unknown-detections/assign', async (req, res) => {
       return res.status(404).json({ error: 'Detection record not found.' });
     }
 
-    if (!detection.rawFaceUrl) {
-      return res.status(400).json({ error: 'Detection has no raw face image for training.' });
-    }
-
-    const rawFacePath = path.join(__dirname, 'public', detection.rawFaceUrl);
-    if (!fs.existsSync(rawFacePath)) {
-      return res.status(404).json({ error: 'Raw face image file missing on disk.' });
+    const rawFacePath = detection.rawFaceUrl ? path.join(__dirname, 'public', detection.rawFaceUrl) : null;
+    const canTrain = rawFacePath && fs.existsSync(rawFacePath);
+    if (!canTrain && !registerAttendance) {
+      return res.status(400).json({ error: 'No usable face crop. Select record attendance to resolve this clip.' });
     }
 
     // 1. Manually allot attendance if requested
@@ -3367,6 +3365,12 @@ app.post('/api/unknown-detections/assign', async (req, res) => {
       io.emit('attendance_updated', savedAttendance);
       io.emit('camera_event_recorded', savedEvent);
       console.log(`[API] Manually recorded camera event and attendance for employee: ${employee.name}`);
+    }
+
+    if (!canTrain) {
+      database.deleteUnknownDetection(detectionId);
+      io.emit('unknown_detection_deleted', detectionId);
+      return res.json({ success: true, message: `Attendance recorded for ${employee.name} from the original crossing.`, retrainSuccess: false });
     }
 
     // Clean name for directory format (matches face recognition python service formatting)
@@ -6949,7 +6953,7 @@ server.listen(PORT, () => {
       io.emit('attendance_updated');
       io.emit('stats_updated');
       io.emit('camera_event_recorded', event);
-      io.emit('unknown_detection_deleted', detectionId);
+      if (detectionId) io.emit('unknown_detection_deleted', detectionId);
     }
   });
 
