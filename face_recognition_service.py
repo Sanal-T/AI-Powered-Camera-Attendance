@@ -4,7 +4,9 @@ Handles face detection, embedding extraction, and employee matching
 """
 
 import os
+import re
 import sys
+import time
 import json
 import base64
 import traceback
@@ -36,7 +38,7 @@ try:
             sess_options = ort.SessionOptions()
         
         # Optimize CPU threads for multi-core host and prevent DirectML memory pattern bloat
-        sess_options.intra_op_num_threads = 2
+        sess_options.intra_op_num_threads = 1 if os.environ.get('ATTENDANCE_ARCHIVE_WORKER') == '1' else 2
         sess_options.inter_op_num_threads = 1
         sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -360,7 +362,7 @@ class FaceRecognitionModel:
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-                avail = ort.get_available_providers()
+                avail = [] if os.environ.get('ATTENDANCE_RECHECK_CPU_ONLY') == '1' else ort.get_available_providers()
                 providers = []
                 if 'CUDAExecutionProvider' in avail:
                     providers.append('CUDAExecutionProvider')
@@ -673,8 +675,9 @@ class FaceRecognitionModel:
                     best_match = emp_id
             
             if best_score >= threshold:
-                logger.info(f"Face recognized: {best_match} (confidence: {best_score:.3f})")
-                results.append((best_match, float(best_score)))
+                base_match = self.strip_prototype_suffix(best_match)
+                logger.info(f"Face recognized: {base_match} (confidence: {best_score:.3f})")
+                results.append((base_match, float(best_score)))
             else:
                 logger.info(f"No match found for a detected face (best score: {best_score:.3f}, threshold: {threshold})")
         
@@ -685,10 +688,53 @@ class FaceRecognitionModel:
                 unique_matches[emp_id] = score
                 
         return list(unique_matches.items())
-    
+
+    @staticmethod
+    def strip_prototype_suffix(employee_id: str) -> str:
+        """Strip internal multi-prototype suffix (e.g. '__cctv') from an embedding key."""
+        return re.sub(r'__cctv(?:_\d+)?$|__proto_\d+$', '', str(employee_id or ''))
+
+    @staticmethod
+    def _normalize_vector(vec) -> Optional[np.ndarray]:
+        if vec is None:
+            return None
+        arr = np.asarray(vec, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if not np.isfinite(norm) or norm <= 0.0:
+            return None
+        return arr / norm
+
+    def _extract_cctv_crop_embedding(self, image_path: str) -> Optional[np.ndarray]:
+        """Extract an embedding from a tight, often dark CCTV crop using border padding and local CLAHE."""
+        image_array = self._load_image_array(image_path)
+        if image_array is None:
+            return None
+
+        h, w = image_array.shape[:2]
+        if min(h, w) < 220:
+            padded = cv2.copyMakeBorder(image_array, h, h, w, w, cv2.BORDER_REPLICATE)
+            scale = max(1.0, 240.0 / max(1, min(h, w)))
+            proc_img = cv2.resize(padded, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        else:
+            proc_img = image_array
+
+        with self.onnx_lock:
+            faces = self.app.get(proc_img)
+        if len(faces) == 0:
+            logger.warning(f"No face detected in CCTV crop: {image_path}")
+            return None
+        if len(faces) > 1:
+            logger.warning(f"Multiple faces detected in CCTV crop: {image_path}")
+            return None
+
+        face = self.extract_embedding_for_face(proc_img, faces[0])
+        return face.embedding
+
     def train_employee_embeddings(self, employee_images_dir: str, force_retrain: bool = False, save_callback=None, target_employee=None) -> Dict[str, np.ndarray]:
         """
-        Train/build embeddings database from employee images with image embeddings cache
+        Train/build embeddings database from employee images with image embeddings cache.
+        Normalizes individual samples before averaging, filters outliers, and builds a dedicated
+        '<employee_id>__cctv' prototype when an employee has both studio photos and valid CCTV crops.
         """
         embeddings_db = self.embeddings_db.copy()
         
@@ -696,9 +742,13 @@ class FaceRecognitionModel:
             logger.warning(f"Employee images directory not found: {employee_images_dir}")
             return embeddings_db
         
-        employee_dirs = [d for d in os.listdir(employee_images_dir) 
-                        if (target_employee is None or d == target_employee)
-                        and os.path.isdir(os.path.join(employee_images_dir, d))]
+        employee_dirs = [
+            d for d in os.listdir(employee_images_dir)
+            if d not in ('raw_faces', 'data')
+            and '__cctv' not in d
+            and (target_employee is None or d == target_employee)
+            and os.path.isdir(os.path.join(employee_images_dir, d))
+        ]
         
         logger.info(f"Training embeddings for {len(employee_dirs)} employees (force_retrain={force_retrain})")
         
@@ -713,6 +763,12 @@ class FaceRecognitionModel:
                 logger.info(f"Loaded {len(image_cache)} cached image embeddings.")
             except Exception as cache_err:
                 logger.warning(f"Could not load image embeddings cache: {cache_err}")
+
+        if force_retrain and target_employee is None:
+            valid_dirs = set(employee_dirs)
+            for existing_key in list(embeddings_db.keys()):
+                if self.strip_prototype_suffix(existing_key) not in valid_dirs:
+                    embeddings_db.pop(existing_key, None)
         
         for employee_id in employee_dirs:
             # Skip if already trained and not forcing a retrain
@@ -721,44 +777,82 @@ class FaceRecognitionModel:
                 continue
                 
             employee_path = os.path.join(employee_images_dir, employee_id)
-            image_files = [f for f in os.listdir(employee_path) 
-                          if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))]
+            image_files = [
+                f for f in os.listdir(employee_path)
+                if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))
+            ]
             
             if not image_files:
                 logger.warning(f"No images found for employee {employee_id}")
                 continue
             
-            employee_embeddings = []
+            studio_samples = []  # list of (filename, unit_vec)
+            cctv_samples = []    # list of (filename, unit_vec)
             
             for image_file in image_files:
-                cache_key = f"{employee_id}/{image_file}"
+                is_cctv = image_file.startswith('cctv_')
+                cache_key = f"{employee_id}/{image_file}#cctv_v2" if is_cctv else f"{employee_id}/{image_file}"
                 embedding = None
                 if cache_key in image_cache:
                     embedding = np.array(image_cache[cache_key], dtype=np.float32)
                 else:
                     image_path = os.path.join(employee_path, image_file)
-                    if image_file.startswith('cctv_'):
-                        try:
-                            embedding = self.extract_face_embedding(image_path, raise_errors=True)
-                        except ValueError:
-                            logger.warning(f"Skipping CCTV training sample without one detectable face: {cache_key}")
+                    if is_cctv:
+                        embedding = self._extract_cctv_crop_embedding(image_path)
                     else:
                         embedding = self.extract_face_embedding(image_path)
                     if embedding is not None:
                         image_cache[cache_key] = embedding.tolist()
                         cache_updated = True
                 
-                if embedding is not None:
-                    employee_embeddings.append(embedding)
+                unit_emb = self._normalize_vector(embedding)
+                if unit_emb is not None:
+                    if is_cctv:
+                        cctv_samples.append((image_file, unit_emb))
+                    else:
+                        studio_samples.append((image_file, unit_emb))
                 else:
                     logger.warning(f"Failed to extract embedding from {employee_id}/{image_file}")
             
-            # Average embeddings for the employee
-            if employee_embeddings:
-                avg_embedding = np.mean(employee_embeddings, axis=0)
-                embeddings_db[employee_id] = avg_embedding / np.linalg.norm(avg_embedding)  # L2 normalize
-                logger.info(f"Trained {len(employee_embeddings)} images for employee {employee_id}")
-                
+            cctv_proto_key = f"{employee_id}__cctv"
+            trained_any = False
+
+            if studio_samples:
+                # Filter corrupted studio outliers against a frontal/median reference
+                center_vecs = [v for fn, v in studio_samples if fn.startswith('center_') and '_aug_' not in fn]
+                ref_vecs = center_vecs if center_vecs else [v for _, v in studio_samples]
+                ref_mean = self._normalize_vector(np.mean(ref_vecs, axis=0))
+                if len(studio_samples) >= 4 and ref_mean is not None:
+                    filtered_studio = [v for _, v in studio_samples if float(np.dot(v, ref_mean)) >= 0.35]
+                    if len(filtered_studio) < 2:
+                        filtered_studio = [v for _, v in studio_samples]
+                else:
+                    filtered_studio = [v for _, v in studio_samples]
+
+                studio_centroid = self._normalize_vector(np.mean(filtered_studio, axis=0))
+                if studio_centroid is not None:
+                    embeddings_db[employee_id] = studio_centroid
+                    trained_any = True
+                    logger.info(f"Trained {len(filtered_studio)}/{len(studio_samples)} studio images for employee {employee_id}")
+
+                    # Keep a dedicated CCTV-angle prototype so large studio sets don't drown out CCTV crops
+                    valid_cctv = [v for _, v in cctv_samples if float(np.dot(v, studio_centroid)) >= 0.18]
+                    if valid_cctv:
+                        cctv_centroid = self._normalize_vector(np.mean(valid_cctv, axis=0))
+                        if cctv_centroid is not None:
+                            embeddings_db[cctv_proto_key] = cctv_centroid
+                            logger.info(f"Trained CCTV prototype ({len(valid_cctv)}/{len(cctv_samples)} crops) for {employee_id}")
+                    else:
+                        embeddings_db.pop(cctv_proto_key, None)
+            elif cctv_samples:
+                cctv_centroid = self._normalize_vector(np.mean([v for _, v in cctv_samples], axis=0))
+                if cctv_centroid is not None:
+                    embeddings_db[employee_id] = cctv_centroid
+                    embeddings_db.pop(cctv_proto_key, None)
+                    trained_any = True
+                    logger.info(f"Trained {len(cctv_samples)} CCTV-only images for employee {employee_id}")
+
+            if trained_any:
                 # Save dynamically after each employee is trained to preserve progress
                 self.embeddings_db = embeddings_db
                 if save_callback:
@@ -799,7 +893,14 @@ class FaceRecognitionModel:
                 with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(save_path), delete=False) as f:
                     temporary_path = f.name
                     json.dump(embeddings_json, f)
-                os.replace(temporary_path, save_path)
+                for attempt in range(5):
+                    try:
+                        os.replace(temporary_path, save_path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05 * (attempt + 1))
             finally:
                 if temporary_path and os.path.exists(temporary_path):
                     os.unlink(temporary_path)
@@ -864,8 +965,9 @@ class FaceRecognitionModel:
                 best_match = emp_id
         
         if best_score >= threshold:
-            logger.info(f"Face recognized: {best_match} (confidence: {best_score:.3f})")
-            return (best_match, float(best_score))
+            base_match = self.strip_prototype_suffix(best_match)
+            logger.info(f"Face recognized: {base_match} (confidence: {best_score:.3f})")
+            return (base_match, float(best_score))
         else:
             logger.info(f"No match found (best score: {best_score:.3f}, threshold: {threshold})")
             return None

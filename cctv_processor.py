@@ -59,10 +59,17 @@ _CUSTOM_FACE_MAPPINGS = {
 }
 
 
+def _strip_prototype_suffix(face_id):
+    if not face_id:
+        return face_id
+    return re.sub(r"__cctv(?:_\d+)?$|__proto_\d+$", "", str(face_id))
+
+
 def _resolve_employee_from_db(face_id, employees):
     """Mirror server.js resolveEmployeeFromFaceId so face IDs map consistently to DB records."""
     if not face_id or not employees:
         return None
+    face_id = _strip_prototype_suffix(face_id)
     for emp in employees:
         if emp.get("id") == face_id:
             return emp
@@ -1531,10 +1538,17 @@ class CCTVStreamProcessor(threading.Thread):
             return None, 0.0
 
         face_obj = self.model.extract_embedding_for_face(det["enhanced_frame"], face_obj)
-        if face_obj.embedding is None or not self.model.embeddings_db:
+        if face_obj.embedding is None:
             return None, 0.0
 
-        embedding = face_obj.embedding / np.linalg.norm(face_obj.embedding)
+        norm = np.linalg.norm(face_obj.embedding)
+        if not np.isfinite(norm) or norm <= 0:
+            return None, 0.0
+        embedding = face_obj.embedding / norm
+        if self.name.lower() == "gate 2 entry":
+            det["tracking_embedding"] = embedding
+        if not self.model.embeddings_db:
+            return None, 0.0
         db_len = len(self.model.embeddings_db)
         if getattr(self, "_emb_matrix_len", -1) != db_len:
             self._emb_ids = list(self.model.embeddings_db.keys())
@@ -1564,6 +1578,7 @@ class CCTVStreamProcessor(threading.Thread):
                 det["confidence"] = 0.0
                 return None, 0.0
 
+        best_match = _strip_prototype_suffix(best_match)
         det["best_match"] = best_match
         det["best_score"] = best_score
         if best_score >= self.threshold:
@@ -1647,6 +1662,18 @@ class CCTVStreamProcessor(threading.Thread):
                     if self._canonical_emp_id(k) != canon
                 }
 
+    def _same_recent_face(self, track, det, now):
+        """Bridge a brief occlusion using face-to-face continuity, even without an enrolled match."""
+        previous = track.get("tracking_embedding")
+        current = det.get("tracking_embedding")
+        if previous is None or current is None or now - track.get("tracking_embedding_time", 0) > 1.2:
+            return False
+        old_emp = track.get("best_emp_id")
+        new_emp = det.get("best_match") if det.get("best_score", 0.0) >= self.threshold else None
+        if old_emp and new_emp and self._canonical_emp_id(old_emp) != self._canonical_emp_id(new_emp):
+            return False
+        return float(np.dot(previous, current)) >= .65
+
     def update_tracker(self, detections, frame, frame_time=None):
         now = frame_time if frame_time is not None else time.time()
         
@@ -1655,8 +1682,10 @@ class CCTVStreamProcessor(threading.Thread):
 
         # Sequential per-person pre-recognition when multiple people/tracks are active
         # so every face is identified one after the other and Hungarian never swaps identities.
+        prefer_head_position = self.name.lower() == "gate 2 entry"
         recheck_identity = any(
-            track.get("best_emp_id") and now - track["last_seen_time"] > 0.4
+            (track.get("best_emp_id") or (prefer_head_position and track.get("tracking_embedding") is not None))
+            and now - track["last_seen_time"] > 0.4
             for track in self.tracks.values()
         )
         if len(detections) >= 2 or (detections and (len(self.tracks) >= 2 or recheck_identity)):
@@ -1671,7 +1700,6 @@ class CCTVStreamProcessor(threading.Thread):
             self._deduplicate_active_track_identities(now)
             return
 
-        prefer_head_position = self.name.lower() == "gate 2 entry"
         track_ids = list(self.tracks.keys())
         track_centroids = [self.tracks[tid]["centroids"][-1] for tid in track_ids]
 
@@ -1707,11 +1735,23 @@ class CCTVStreamProcessor(threading.Thread):
                     # Forbid attaching to stale tracks (especially anonymous tracks that may belong to someone else)
                     if dt > max_gap:
                         cost_matrix[d_idx, t_idx] = 1e6
-                    elif (prefer_head_position or self.tracks[tid].get("confirmed")) and track_canon and dt > 0.4 and det_canon != track_canon:
+                    elif (prefer_head_position or self.tracks[tid].get("confirmed")) and track_canon and dt > 0.4 and det_canon != track_canon and not (
+                            prefer_head_position and dt <= 1.0 and CCTVStreamProcessor._same_recent_face(self, self.tracks[tid], det, now)):
                         # Gate 2 overlaps can transfer a waiting person's identity even before a punch.
                         cost_matrix[d_idx, t_idx] = 1e6
                     elif track_canon and det_canon and track_canon != det_canon:
                         # Strictly prevent Person B's face from attaching to Person A's track
+                        cost_matrix[d_idx, t_idx] = 1e6
+                    elif (prefer_head_position and dt > .4 and not track_canon
+                          and self.tracks[tid].get("crossed")
+                          and not CCTVStreamProcessor._same_recent_face(self, self.tracks[tid], det, now)):
+                        # Keep verified anonymous crossings intact until they can be logged.
+                        cost_matrix[d_idx, t_idx] = 1e6
+                    elif (prefer_head_position and dt > .4 and not track_canon
+                          and self.tracks[tid].get("tracking_embedding") is not None
+                          and det.get("tracking_embedding") is not None
+                          and now - self.tracks[tid].get("tracking_embedding_time", 0) <= 1.2
+                          and not CCTVStreamProcessor._same_recent_face(self, self.tracks[tid], det, now)):
                         cost_matrix[d_idx, t_idx] = 1e6
                     else:
                         dist = float(np.linalg.norm(dc - np.array(tc, dtype=np.float32)))
@@ -1852,6 +1892,8 @@ class CCTVStreamProcessor(threading.Thread):
             "current_head": curr_head,
             "current_chest": curr_chest,
             "current_pose_body": det.get("pose_body", False),
+            "tracking_embedding": det.get("tracking_embedding"),
+            "tracking_embedding_time": now,
             "approach_poses": [(now, curr_leg, curr_chest[1])] if det.get("pose_body") else [],
             "current_leg": curr_leg,
             "chest_x_start": curr_chest[0],
@@ -2178,8 +2220,22 @@ class CCTVStreamProcessor(threading.Thread):
         if self.name.lower() == "gate 2 entry" and track["current_pose_body"]:
             poses = track["approach_poses"]
             if poses and now - poses[-1][0] > 0.4:
-                poses.clear()
+                # A brief occlusion can hide the exact crossing frame. Keep the
+                # measured approach only when the returning face confirms the
+                # same identity; the directional checks still require intermediate poses.
+                previous_employee = track.get("best_emp_id")
+                same_employee = (
+                    now - poses[-1][0] <= 1.0
+                    and det.get("face_obj") is not None
+                    and previous_employee and det.get("best_match")
+                    and det.get("best_score", 0.0) >= self.threshold
+                    and self._canonical_emp_id(previous_employee) == self._canonical_emp_id(det["best_match"])
+                )
+                same_face = now - poses[-1][0] <= 1.0 and CCTVStreamProcessor._same_recent_face(self, track, det, now)
+                if not same_employee and not same_face:
+                    poses.clear()
             poses.append((now, curr_leg, curr_chest[1]))
+            poses[:] = [sample for sample in poses if now - sample[0] <= 2.5]
             del poses[:-25]
         track["current_leg"] = curr_leg
         track["track_min_leg_y"] = min(track.get("track_min_leg_y", curr_leg[1]), curr_leg[1])
@@ -2214,10 +2270,13 @@ class CCTVStreamProcessor(threading.Thread):
         # If the track has been lost for more than 0.4s (approx 6 frames at 15fps),
         # reset recognition attempts to verify the identity of the re-acquired target.
         if dt > 0.4:
+            track.pop("last_identity_hit", None)
             logger.info(f"[{self.name}] Track {tid} re-acquired after {dt:.2f}s gap. Resetting recognition attempts.")
             track["rec_attempts"] = 0
             # Never inherit an earlier anonymous crossing across a >=0.8s disappearance gap
-            if dt > 0.8 and track.get("best_emp_id") is None:
+            if dt > 0.8 and track.get("best_emp_id") is None and not (
+                dt <= 1.0 and CCTVStreamProcessor._same_recent_face(self, track, det, now)
+            ):
                 track["crossed"] = False
                 track["crossing_time"] = 0.0
                 track["crossing_direction"] = ""
@@ -2268,6 +2327,12 @@ class CCTVStreamProcessor(threading.Thread):
         better_review = review_face is None or area > review_face[2]
         if gate2 and review_face is not None:
             better_review = sharpness * area ** 0.5 > track.get("review_face_sharpness", 0.0) * review_face[2] ** 0.5
+            # Prefer a crop that can pass the unknown visitor size filter.
+            previous_box = review_face[1]
+            previous_large = min(previous_box[2] - previous_box[0], previous_box[3] - previous_box[1]) >= 50
+            current_large = min(x2 - x1, y2 - y1) >= 50
+            if current_large != previous_large:
+                better_review = current_large
         if (face_obj is not None and det["liveness"] and frame is not None
                 and better_review):
             track["review_face"] = (frame.copy(), det["bbox"], area, det.get("body_bbox"), now)
@@ -2328,7 +2393,15 @@ class CCTVStreamProcessor(threading.Thread):
                         track["rec_misses_since_hit"] = 0
                     else:
                         track["rec_misses_since_hit"] = track.get("rec_misses_since_hit", 0) + 1
-                        if track["rec_misses_since_hit"] >= 6:
+                        # Six frames at 15 FPS can erase a consensus just before the line.
+                        # Only bridge a short continuous run with the same leading candidate.
+                        if not best_match or self._canonical_emp_id(best_match) != self._canonical_emp_id(cur_emp):
+                            track.pop("last_identity_hit", None)
+                        recent_consensus = (
+                            gate2 and track["face_matches"].get(cur_emp, 0) >= 3
+                            and now - track.get("last_identity_hit", float("-inf")) <= 0.75
+                        )
+                        if track["rec_misses_since_hit"] >= 6 and not recent_consensus:
                             logger.info(
                                 f"[{self.name}] [Decay] Clearing unconfirmed weak identity '{cur_emp}' on track {tid} after 6 non-matching clear frames."
                             )
@@ -2380,6 +2453,7 @@ class CCTVStreamProcessor(threading.Thread):
             
         if best_match_resolved and best_score_resolved >= self.threshold:
             track["face_matches"][best_match_resolved] = track["face_matches"].get(best_match_resolved, 0) + 1
+            track["last_identity_hit"] = now
             track["emp_confidences"][best_match_resolved] = max(track["emp_confidences"].get(best_match_resolved, 0.0), best_score_resolved)
             track["rec_misses_since_hit"] = 0
 
@@ -2428,6 +2502,10 @@ class CCTVStreamProcessor(threading.Thread):
         track["track_max_y"] = max(track.get("track_max_y", curr_centroid[1]), curr_centroid[1])
         track["track_min_x"] = min(track.get("track_min_x", curr_centroid[0]), curr_centroid[0])
         track["track_max_x"] = max(track.get("track_max_x", curr_centroid[0]), curr_centroid[0])
+
+        if det.get("tracking_embedding") is not None:
+            track["tracking_embedding"] = det["tracking_embedding"]
+            track["tracking_embedding_time"] = now
 
         # Path tracking and crossing checks
         h, w = frame.shape[:2] if frame is not None else (720, 1280)
@@ -2527,6 +2605,7 @@ class CCTVStreamProcessor(threading.Thread):
                     track["crossing_time"] = now
                     track["crossing_point"] = crossing_point
                     track["observed_crossing"] = True
+                    track["crossing_pose_verified"] = bool(det.get("pose_body"))
                     track["crossing_direction"] = crossing_dir
                     logger.info(f"[{self.name}] [Path Track] Verified crossing at {crossing_point} for track {tid} with direction: {crossing_dir}")
                     # Update best frame/bbox if no recognized or real-face frame was captured yet
@@ -2567,6 +2646,7 @@ class CCTVStreamProcessor(threading.Thread):
         track["door_open_seen"] = False
 
         is_unknown = False
+        safe_unknown_crop = True
         review_face = track.get("review_face")
         if not emp_id or confidence < self.threshold:
             cam_cfg = _CAMERA_PUNCH_BOXES.get(self.name.lower(), {})
@@ -2587,14 +2667,20 @@ class CCTVStreamProcessor(threading.Thread):
             bx1, by1, bx2, by2 = bbox
             bw, bh = bx2 - bx1, by2 - by1
             aspect_ratio = bw / float(bh) if bh > 0 else 0.0
-            if bw < 50 or bh < 50 or aspect_ratio < 0.60 or aspect_ratio > 1.45:
+            pose_verified = bool(track.get("observed_crossing") and track.get("crossing_pose_verified")
+                                 and track.get("has_real_face"))
+            safe_unknown_crop = bool(review_face is not None and bw >= 22 and bh >= 22
+                                     and .60 <= aspect_ratio <= 1.45)
+            if (bw < 50 or bh < 50 or aspect_ratio < 0.60 or aspect_ratio > 1.45) and not pose_verified:
                 logger.info(f"[{self.name}] Skipping unknown log for non-human shape on track {tid} ({bw:.0f}x{bh:.0f}, ratio={aspect_ratio:.2f}).")
                 return
 
             # 3. Require liveness/sharpness (filters out blurry plant leaves, reflections on glass, car windows)
-            if not track.get("liveness_passed", False):
+            if not track.get("liveness_passed", False) and not pose_verified:
                 logger.info(f"[{self.name}] Skipping unknown log for blurry/reflection object on track {tid} (liveness failed).")
                 return
+            if pose_verified and not safe_unknown_crop:
+                logger.info(f"[{self.name}] Saving verified unknown crossing for track {tid} with video evidence only.")
 
             # 4. Require genuine walking trajectory displacement for unknown visitors (>= 45px)
             track_min_x = track.get("track_min_x", 0)
@@ -2682,7 +2768,7 @@ class CCTVStreamProcessor(threading.Thread):
             best_bbox_src = track.get("best_bbox", bbox)
         
         raw_face_base64 = ""
-        if target_frame is not None:
+        if target_frame is not None and (not is_unknown or safe_unknown_crop):
             try:
                 h, w = target_frame.shape[:2]
                 x1, y1, x2, y2 = map(int, best_bbox_src)

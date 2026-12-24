@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const XLSX = require('xlsx');
 const { randomUUID } = require('node:crypto');
+const { Worker, isMainThread, workerData } = require('node:worker_threads');
 
 const DB_PATH = path.join(__dirname, 'data.json');
 const BACKUPS_DIR = path.join(__dirname, 'backups');
@@ -147,7 +148,7 @@ class Database {
     }
     
     // Perform initial Excel compilation on boot
-    this.syncToExcel();
+    this.syncToExcelAsync();
   }
 
   // Read DB safely
@@ -2222,22 +2223,38 @@ class Database {
     this.isSyncingExcel = true;
     
     setTimeout(() => {
-      try {
-        this.syncToExcel();
-      } catch (err) {
-        console.error("[Excel Sync Async] Background compilation failed:", err);
-      } finally {
+      if (this.skipExcelSync) {
+        this.isSyncingExcel = false;
+        this.pendingExcelSync = true;
+        return;
+      }
+      // All changes made while waiting are included in the new snapshot.
+      this.pendingExcelSync = false;
+      const finish = () => {
         this.isSyncingExcel = false;
         if (this.pendingExcelSync) {
           this.pendingExcelSync = false;
           this.syncToExcelAsync();
         }
+      };
+      try {
+        const worker = new Worker(__filename, {
+          workerData: { attendanceExcelSnapshot: this.read() }
+        });
+        worker.once('error', err => console.error("[Excel Sync Async] Background compilation failed:", err));
+        worker.once('exit', code => {
+          if (code !== 0) console.error("[Excel Sync Async] Worker exited with code", code);
+          finish();
+        });
+      } catch (err) {
+        console.error("[Excel Sync Async] Background compilation failed:", err);
+        finish();
       }
-    }, 50);
+    }, 5000);
   }
 
   // --- Live Excel Compile Engine ---
-  syncToExcel() {
+  syncToExcel(excelPath = EXCEL_PATH) {
     console.log("[Excel Sync] Recompiling Attendance_Payroll.xlsx...");
     try {
       const db = this.read();
@@ -2348,14 +2365,11 @@ class Database {
       }
       
       // Atomic Excel file update
-      const tempExcelPath = `${EXCEL_PATH}.tmp`;
+      const tempExcelPath = `${excelPath}.tmp`;
       XLSX.writeFile(wb, tempExcelPath, { bookType: 'xlsx' });
-      
-      if (fs.existsSync(EXCEL_PATH)) {
-        fs.unlinkSync(EXCEL_PATH);
-      }
-      fs.renameSync(tempExcelPath, EXCEL_PATH);
-      console.log(`[Excel Sync] Spreadsheet updated successfully at: ${EXCEL_PATH}`);
+
+      fs.renameSync(tempExcelPath, excelPath);
+      console.log(`[Excel Sync] Spreadsheet updated successfully at: ${excelPath}`);
       return true;
     } catch (err) {
       console.error("[Excel Sync] Sync failed:", err);
@@ -3335,4 +3349,11 @@ class Database {
   }
 }
 
-module.exports = new Database();
+if (!isMainThread && workerData?.attendanceExcelSnapshot) {
+  // Compile from an isolated snapshot. Never initialize or write the live database here.
+  const snapshotDatabase = Object.create(Database.prototype);
+  snapshotDatabase.dbCache = workerData.attendanceExcelSnapshot;
+  if (!snapshotDatabase.syncToExcel(workerData.excelPath)) process.exitCode = 1;
+} else {
+  module.exports = new Database();
+}
