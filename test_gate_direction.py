@@ -7,6 +7,99 @@ from cctv_processor import CCTVStreamProcessor, _evaluate_punch_box
 
 
 class GateDirectionTest(unittest.TestCase):
+    def test_gate2_unknown_face_continuity_through_occlusion(self):
+        for vector, expected in (([1., 0.], True), ([0., 1.], False)):
+            camera = Mock()
+            camera.name = "Gate 2 Entry"
+            camera.threshold = .42
+            camera.invert_direction = False
+            camera.tracks = {}
+            camera.next_track_id = 1
+            camera._recognize_detection.return_value = (None, 0.)
+            camera._resolve_track_identity.side_effect = lambda track: CCTVStreamProcessor._resolve_track_identity(camera, track)
+            frame = processor.np.zeros((720, 1280, 3), dtype="uint8")
+            det = dict(centroid=(650, 175), bbox=(635, 160, 665, 190), face_obj=object(),
+                       liveness=True, sharpness=900, pose_body=True, feet_point=(647, 560),
+                       chest_point=(647, 277), tracking_embedding=processor.np.array([1., 0.]))
+            CCTVStreamProcessor.register_track(camera, det, 100, frame)
+            for offset, feet, chest in ((.1, 578, 289), (.2, 595, 302), (.3, 598, 303)):
+                CCTVStreamProcessor.update_track(camera, 1, dict(det, feet_point=(650, feet),
+                    chest_point=(650, chest)), 100+offset, frame)
+            CCTVStreamProcessor.update_track(camera, 1, dict(det, feet_point=(645, 701),
+                chest_point=(657, 337), tracking_embedding=processor.np.array(vector)), 100.9, frame)
+            self.assertEqual(camera.tracks[1]["crossed"], expected)
+
+    def test_verified_unknown_crossing_keeps_video_without_usable_crop(self):
+        camera = Mock()
+        camera.name = "Gate 2 Entry"
+        camera.threshold = .42
+        camera.tracks = {1: dict(bboxes=[(10, 10, 25, 25)], crossing_direction="entry",
+                                crossing_time=100, observed_crossing=True, crossing_pose_verified=True,
+                                has_real_face=True, frames_active=8, track_min_y=100, track_max_y=190)}
+        with patch.object(processor.threading, "Thread") as worker:
+            CCTVStreamProcessor.confirm_attendance_event(camera, 1, None)
+            worker.assert_called_once()
+            args = worker.call_args.kwargs["args"]
+            self.assertEqual((args[4], args[7], args[8]), ("unknown", "entry", ""))
+
+    def test_gate2_reacquired_person_crosses_during_short_occlusion(self):
+        for match, score, expected in (("employee", .518, True),
+                                        ("different", .518, False),
+                                        ("employee", .39, False)):
+            with self.subTest(match=match, score=score):
+                camera = Mock()
+                camera.name = "Gate 2 Entry"
+                camera.threshold = .42
+                camera.invert_direction = False
+                camera.tracks = {}
+                camera.next_track_id = 1
+                camera._canonical_emp_id.side_effect = lambda name: name
+                camera._resolve_track_identity.side_effect = lambda track: CCTVStreamProcessor._resolve_track_identity(camera, track)
+                camera._recognize_detection.side_effect = lambda det: (det["best_match"], det["best_score"])
+                frame = processor.np.zeros((720, 1280, 3), dtype="uint8")
+                detection = dict(centroid=(650, 175), bbox=(625, 150, 675, 200),
+                                 face_obj=object(), liveness=True, sharpness=900,
+                                 pose_body=True, feet_point=(647, 560), chest_point=(647, 277),
+                                 best_match="employee", best_score=.50)
+                CCTVStreamProcessor.register_track(camera, detection, 100, frame)
+                for offset, feet, chest in ((.1, 578, 289), (.2, 595, 302), (.3, 598, 303)):
+                    CCTVStreamProcessor.update_track(camera, 1, dict(detection,
+                        feet_point=(650, feet), chest_point=(650, chest)), 100+offset, frame)
+                CCTVStreamProcessor.update_track(camera, 1, dict(detection,
+                    feet_point=(645, 701), chest_point=(657, 337), best_match=match,
+                    best_score=score), 100.9, frame)
+                self.assertEqual(camera.confirm_attendance_event.called, expected)
+                if expected:
+                    self.assertEqual(camera.tracks[1]["crossing_time"], 100.9)
+
+    def test_gate2_recognition_dip_at_line(self):
+        camera = Mock()
+        camera.name = "Gate 2 Entry"
+        camera.threshold = .42
+        camera.invert_direction = False
+        camera.tracks = {}
+        camera.next_track_id = 1
+        camera._canonical_emp_id.side_effect = lambda name: name
+        camera._resolve_track_identity.side_effect = lambda track: CCTVStreamProcessor._resolve_track_identity(camera, track)
+        camera._recognize_detection.side_effect = lambda det: (det["best_match"], det["best_score"])
+        frame = processor.np.zeros((720, 1280, 3), dtype="uint8")
+        detection = dict(centroid=(640, 200), bbox=(621, 179, 659, 221), face_obj=object(),
+                         liveness=True, sharpness=900, pose_body=True, feet_point=(640, 500),
+                         chest_point=(640, 300), best_match="employee", best_score=.455)
+        CCTVStreamProcessor.register_track(camera, detection, 100, frame)
+        scores = [.400, .474, .488, .419, .431, .445, .454, .412, .377, .424,
+                  .365, .391, .380, .386, .361, .408]
+        for i, score in enumerate(scores, 1):
+            det = dict(detection, best_score=score, feet_point=(640, 452 + 12 * i),
+                       chest_point=(640, 300 + 4 * i), bbox=(610, 168, 670, 232), sharpness=200)
+            CCTVStreamProcessor.update_track(camera, 1, det, 100 + i * .07, frame)
+        camera.confirm_attendance_event.assert_called_once()
+        track = camera.tracks[1]
+        self.assertEqual(track["crossing_time"], 100 + len(scores) * .07)
+        self.assertEqual(track["best_emp_id"], "employee")
+        self.assertEqual(track["face_matches"]["employee"], 7)
+        self.assertEqual(track["review_face"][1], (610, 168, 670, 232))
+
     def test_gate2_waiting_people_and_foreground_overlap(self):
         for feet, chest, pose, expected in (
             ([680, 680, 680, 987], [310, 310, 310, 470], True, False),

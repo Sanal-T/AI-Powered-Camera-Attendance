@@ -11,13 +11,11 @@
   <!-- Google Fonts - Outfit -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <!-- Lucide Icons (Local/Offline) -->
-  <script src="/lucide.min.js"></script>
-  <!-- Chart.js CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script defer src="/lucide.min.js"></script>
   <!-- Socket.io -->
-  <script src="/socket.io/socket.io.js"></script>
+  <script defer src="/socket.io/socket.io.js"></script>
   <!-- Custom Stylesheet -->
   <link rel="stylesheet" href="style.css">
   <!-- Sidebar Collapse State Restorer (Prevents Layout Flash on Load) -->
@@ -168,7 +166,7 @@
           <!-- Detections list grid -->
           <div id="unknown-detections-container" class="unknown-list-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; padding-top: 8px;">
             <div class="loading-state" style="grid-column: 1 / -1; text-align: center; padding: 40px; color: var(--text-tertiary);">
-              <p style="margin: 0; font-size: 0.85rem;">No unknown visitor logs recorded today.</p>
+              <p style="margin: 0; font-size: 0.85rem;">Loading visitor logs…</p>
             </div>
           </div>
         </div>
@@ -180,11 +178,7 @@
 
   
 
-  <!-- Lucide Script Boot -->
-  <script>
-    lucide.createIcons();
-  </script>
   <!-- Frontend Controller Script -->
-  <script src="app.js"></script>
+  <script defer src="app.js"></script>
 </body>
 </html>

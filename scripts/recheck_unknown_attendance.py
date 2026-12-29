@@ -85,7 +85,7 @@ def face_overlap(first, second):
     return intersection / union if union > 0 else 0.0
 
 
-def inspect_clip(model, raw_path, video_path, matrix, ids, audit):
+def inspect_clip(model, raw_path, video_path, matrix, ids, audit, sample_fps=None):
     raw = cv2.imread(raw_path)
     if raw is None:
         audit["reason"] = "unreadable saved crop"
@@ -114,6 +114,8 @@ def inspect_clip(model, raw_path, video_path, matrix, ids, audit):
                  crop_size=list(raw.shape[:2]))
     try:
         stride = max(1, int(np.ceil(capture.get(cv2.CAP_PROP_FRAME_COUNT) / 180)))
+        if sample_fps:
+            stride = max(stride, round(capture.get(cv2.CAP_PROP_FPS) / sample_fps))
         for index in range(180 * stride):
             if not capture.grab():
                 break

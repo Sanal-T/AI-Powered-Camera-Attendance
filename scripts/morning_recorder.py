@@ -1,4 +1,4 @@
-"""Archive the configured gate video from 08:40 to 09:10 IST, independent of attendance."""
+"""Archive configured gate video independently of attendance."""
 import json
 import logging
 import msvcrt
@@ -15,6 +15,7 @@ import imageio_ffmpeg
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "morning-recordings"
+EVENING_ARCHIVE = ROOT / "evening-recordings"
 IST = timezone(timedelta(hours=5, minutes=30))
 LOGGER = logging.getLogger("morning_recorder")
 
@@ -65,10 +66,12 @@ def prune(folder, now):
                     directory.rmdir()
 
 
-def record_window():
+def record_window(evening=False):
     now = datetime.now(IST)
-    start = now.replace(hour=8, minute=40, second=0, microsecond=0)
-    end = start + timedelta(minutes=30)
+    start = now.replace(hour=17 if evening else 8, minute=0 if evening else 40,
+                        second=0, microsecond=0)
+    end = start + timedelta(minutes=90 if evening else 30)
+    folder = EVENING_ARCHIVE if evening else ARCHIVE
     if not start <= now < end or (ARCHIVE / "paused.txt").exists():
         return
     # The original scheduled task is also an interactive fallback.
@@ -76,10 +79,13 @@ def record_window():
         if not acquired:
             return
         cameras = json.loads((ROOT / "data/camera_configs.json").read_text(encoding="utf-8"))
-        LOGGER.info("Morning recording started for %d cameras at %s IST (scheduled %s)",
-                    len(cameras), now.strftime("%H:%M:%S"), start.strftime("%H:%M"))
+        if evening:
+            cameras = {key: camera for key, camera in cameras.items()
+                       if camera["name"] in ("Gate 1 Exit", "Gate 2 Exit") and camera["event_type"] == "exit"}
+        LOGGER.info("%s recording started for %d cameras at %s IST (scheduled %s)",
+                    "Evening" if evening else "Morning", len(cameras), now.strftime("%H:%M:%S"), start.strftime("%H:%M"))
         with ThreadPoolExecutor(max_workers=max(1, len(cameras))) as pool:
-            jobs = [pool.submit(record, key, camera, end.timestamp(), ARCHIVE / start.date().isoformat())
+            jobs = [pool.submit(record, key, camera, end.timestamp(), folder / start.date().isoformat())
                     for key, camera in cameras.items()]
             for job in jobs:
                 job.result()
@@ -87,6 +93,13 @@ def record_window():
 
 def main():
     ARCHIVE.mkdir(exist_ok=True)
+    if "--evening" in sys.argv:
+        EVENING_ARCHIVE.mkdir(exist_ok=True)
+        logging.basicConfig(filename=EVENING_ARCHIVE / "recorder.log", level=logging.INFO,
+                            format="%(asctime)s %(levelname)s %(message)s")
+        prune(EVENING_ARCHIVE, time.time())
+        record_window(evening=True)
+        return
     logging.basicConfig(filename=ARCHIVE / "recorder.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     if "--watch" not in sys.argv:

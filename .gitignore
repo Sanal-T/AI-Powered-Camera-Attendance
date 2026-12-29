@@ -36,3 +36,4 @@ test_live_overlay.jpg
 __pycache__/
 *.pyc
 /morning-recordings/
+/evening-recordings/

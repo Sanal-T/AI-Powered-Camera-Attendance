@@ -1,0 +1,50 @@
+[
+  {
+    "date": "2026-12-23",
+    "employee": "Anish Kumar Mk",
+    "direction": "in",
+    "time": "08:47:05",
+    "video": "/uploads/camera_videos/video_1797995830442_unknown.mp4",
+    "estimated": false
+  },
+  {
+    "date": "2026-12-23",
+    "employee": "Bimal Rana",
+    "direction": "in",
+    "time": "08:55:22",
+    "video": "/uploads/camera_videos/video_1797996326354_unknown.mp4",
+    "estimated": false
+  },
+  {
+    "date": "2026-12-22",
+    "employee": "Sreelakshmi R",
+    "direction": "in",
+    "time": "09:07:25",
+    "video": "/uploads/camera_videos/video_1797910649079_unknown.mp4",
+    "estimated": false
+  },
+  {
+    "date": "2026-12-22",
+    "employee": "Sino V K",
+    "direction": "out",
+    "time": "18:09:53",
+    "video": "/uploads/camera_videos/video_1797943205307_unknown.mp4",
+    "estimated": false
+  },
+  {
+    "date": "2026-12-21",
+    "employee": "Siju Thomas",
+    "direction": "out",
+    "time": "18:25:13",
+    "video": "/uploads/camera_videos/video_1797857713400_siju_thomas_recovered.mp4",
+    "estimated": true
+  },
+  {
+    "date": "2026-12-23",
+    "employee": "Raji Kannan",
+    "direction": "in",
+    "time": "08:52:09",
+    "video": "/uploads/camera_videos/video_1797996129650_raji_kannan_recovered.mp4",
+    "estimated": true
+  }
+]
