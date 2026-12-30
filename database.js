@@ -906,6 +906,63 @@ class Database {
     };
   }
 
+  recalculateMonthCalculatedPay(monthStr = '2026-12', options = {}) {
+    const { force = false, backupDir = BACKUPS_DIR } = options;
+    const db = this.read();
+    if (!db.settings) db.settings = {};
+    const flagKey = `payRecalculatedAt_${monthStr}`;
+    if (!force && db.settings[flagKey]) {
+      return { skipped: true, monthStr, updated: 0 };
+    }
+
+    if (fs.existsSync(DB_PATH)) {
+      try {
+        if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = path.join(backupDir, `data_pre_${monthStr}_pay_recalc_${stamp}.json`);
+        fs.copyFileSync(DB_PATH, backupPath);
+        console.log(`[Database] Pre-recalc backup saved to ${backupPath}`);
+      } catch (bakErr) {
+        console.error('[Database] Aborting pay recalculation because backup failed:', bakErr.message);
+        return { skipped: true, error: bakErr.message, updated: 0 };
+      }
+    }
+
+    const empMap = new Map((db.employees || []).map(e => [e.id, e]));
+    let updated = 0;
+    let skippedManual = 0;
+    let unchanged = 0;
+
+    for (const rec of (db.attendance || [])) {
+      if (!rec || !rec.date || !rec.date.startsWith(monthStr)) continue;
+      if (rec.isManualOverride) {
+        skippedManual++;
+        continue;
+      }
+      if (!rec.checkIn || !rec.checkOut || rec.status === 'absent' || rec.status === 'leave') {
+        continue;
+      }
+      const emp = empMap.get(rec.employeeId);
+      if (!emp) continue;
+
+      const math = this.calculateShift(emp, rec.checkIn, rec.checkOut, rec);
+      const oldWage = Number(rec.calculatedWage) || 0;
+      const newWage = Number(math.calculatedWage) || 0;
+      if (Math.abs(oldWage - newWage) > 0.009) {
+        rec.calculatedWage = newWage;
+        updated++;
+      } else {
+        unchanged++;
+      }
+    }
+
+    db.settings[flagKey] = new Date().toISOString();
+    this.writeAtomic(db, true);
+    this.syncToExcelAsync();
+    console.log(`[Database] Recalculated ${monthStr} pay: ${updated} updated, ${unchanged} unchanged, ${skippedManual} manual overrides preserved.`);
+    return { skipped: false, monthStr, updated, unchanged, skippedManual };
+  }
+
   // Get raw records in database
   getRawAttendance() {
     return this.read().attendance;
