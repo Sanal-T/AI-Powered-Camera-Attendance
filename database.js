@@ -843,15 +843,17 @@ class Database {
     const isOfficeStaff = employee.modeOfWork && employee.modeOfWork.toLowerCase().trim() === 'office staff';
     const isEligible = employee.otEligible !== undefined ? (employee.otEligible === true || employee.otEligible === 'true') : !isOfficeStaff;
     const isAutoClosed = !!(record && record.autoCheckedOut);
-    
+    const travelHours = Math.max(0, Number(record?.travelHours) || 0);
+    const travelPaidRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+    const travelPay = travelHours * travelPaidRatio * hourlyRate;
+
     const forceHalfDay = record && record.status === 'half-day leave';
     if (totalHours >= F && !forceHalfDay) {
-      // Full Day + Overtime
+      // Full Day + Overtime metadata
       isFullDay = true;
       regularHours = F;
       if (!isEligible || isAutoClosed) {
         otHours = 0.0;
-        calculatedWage = dailyRate;
       } else {
         const exactOT = totalHours - overtimeBaseHours;
         const graceHours = (Number(employee.otGraceMinutes) || 0) / 60;
@@ -868,23 +870,28 @@ class Database {
         } else {
           otHours = 0.0;
         }
-        calculatedWage = Number((dailyRate + (otHours * hourlyRate)).toFixed(2));
       }
     } else if (totalHours >= h || forceHalfDay) {
-      // Half Day + Extra Hours
+      // Half Day + Extra Hours metadata
       isHalfDay = true;
       regularHours = h;
-      if (!isEligible) {
-        extraHours = 0.0;
-        calculatedWage = Number((dailyRate * 0.5).toFixed(2));
-      } else {
+      if (isEligible) {
         extraHours = Math.max(0.0, Number((totalHours - h).toFixed(2)));
-        calculatedWage = Number(((dailyRate * 0.5) + (extraHours * hourlyRate)).toFixed(2));
       }
     } else {
-      // Under Half-Day (Hourly rate)
+      // Under Half-Day
       regularHours = totalHours;
-      calculatedWage = Number((totalHours * hourlyRate).toFixed(2));
+    }
+
+    if (isEligible) {
+      // Hourly pay * total hours (including overtime) + travel time at travelPaidRatio (default 0.5)
+      calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
+    } else if (isFullDay) {
+      calculatedWage = Number((dailyRate + travelPay).toFixed(2));
+    } else if (isHalfDay) {
+      calculatedWage = Number(((dailyRate * 0.5) + travelPay).toFixed(2));
+    } else {
+      calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
     }
     
     return {
