@@ -2525,6 +2525,9 @@ class Database {
         amount = Number((actualSalary * (workingDays / stdWorkingDays)).toFixed(2));
       }
       
+      const isEmpOtEligible = emp.otEligible !== undefined ? (emp.otEligible === true || emp.otEligible === 'true') : !isOfficeStaff;
+      const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+
       let F = 8.0;
       const { shiftStart, shiftEnd } = this.getEmployeeShiftForDate(emp, null);
       if (shiftStart && shiftEnd) {
@@ -2540,10 +2543,10 @@ class Database {
         }
       }
       const hourlyRate = Number(emp.hourlyRate) || Number((dailyRate / F).toFixed(2)) || 0.0;
-      
+
       // OT Hours: Sum of otHours from logs (unless overridden)
       let defaultOtHours = 0.0;
-      if (!isOfficeStaff) {
+      if (isEmpOtEligible) {
         empLogs.forEach(log => {
           if (log.status === 'completed' && log.otHours > 0) {
             defaultOtHours += Number(log.otHours);
@@ -2555,6 +2558,25 @@ class Database {
       const otPayout = isDailyWageWorker
         ? Number((otHours * hourlyRate).toFixed(2))
         : Number((otHours * hourlyRate * overtimeRateMultiplier).toFixed(2));
+
+      // Align non-fixed daily wage workers' earned work pay with hourlyRate * totalHours
+      const isSalaryFixed = (emp.fixedSalary === true || emp.fixedSalary === 'true' || emp.salaryLocked === true);
+      if (isDailyWageWorker && !isSalaryFixed && adj.lopDays === undefined) {
+        let totalWorkPaySum = 0.0;
+        empLogs.forEach(log => {
+          const isPresentLog = log.status === 'completed' || (log.status === 'checked-in' && log.checkOut) || (log.status === 'late' && log.checkIn && log.checkOut) || log.status === 'Late Check-in' || log.status === 'Early Check-out' || log.status === 'half-day leave';
+          if (!isPresentLog) return;
+          const hrsWorked = log.status === 'absent' || log.status === 'leave' ? 0.0 : Number(((log.duration || 0) / 60).toFixed(2));
+          const logTravelPay = Number(((Number(log.travelHours) || 0) * travelRatio * hourlyRate).toFixed(2));
+          if (log.isManualOverride) {
+            totalWorkPaySum += Math.max(0, Number(log.calculatedWage || 0) - logTravelPay);
+          } else {
+            totalWorkPaySum += Number((hrsWorked * hourlyRate).toFixed(2));
+          }
+        });
+        const baseOtPayout = Number((defaultOtHours * hourlyRate).toFixed(2));
+        amount = Number(Math.max(0, totalWorkPaySum - baseOtPayout).toFixed(2));
+      }
       
       // Travel Time Hours
       let defaultTravelHours = 0.0;
@@ -2564,7 +2586,6 @@ class Database {
         }
       });
       const travelTimeHours = adj.travelTimeHours !== undefined ? Number(adj.travelTimeHours) : Number(defaultTravelHours.toFixed(2));
-      const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
       const travelTimePayout = Number((travelTimeHours * travelRatio * hourlyRate).toFixed(2));
       
       // Extra Days
@@ -2700,10 +2721,7 @@ class Database {
             otHours = actualOtHours;
             
             const dailyRate = Number(welder.dailyRate) || 0.0;
-            const hourlyRate = Number(welder.hourlyRate) || 0.0;
-            
             let F = 8.0;
-            let h = 4.0;
             const { shiftStart, shiftEnd } = this.getEmployeeShiftForDate(welder, log.date);
             if (shiftStart && shiftEnd) {
               try {
@@ -2713,44 +2731,31 @@ class Database {
                 if (shiftMinutes < 0) shiftMinutes += 24 * 60;
                 const shiftHours = shiftMinutes / 60;
                 F = shiftHours >= 9.0 ? shiftHours - 1.0 : shiftHours;
-                h = F / 2.0;
               } catch(e) {}
             }
-            
+            const hourlyRate = Number(welder.hourlyRate) || (F > 0 && dailyRate > 0 ? Number((dailyRate / F).toFixed(2)) : 0.0);
+
+            travelHours = Number(log.travelHours) || 0.0;
+            const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+            const dayTravelPay = Number((travelHours * travelRatio * hourlyRate).toFixed(2));
+
             let dailyWage = 0.0;
-            const forceHalfDay = log.status === 'half-day leave';
-            
             if (log.isManualOverride) {
               const manualWage = Number(log.calculatedWage) || 0.0;
-              if (isWeekEndingDay) {
-                const manualOt = Number(log.otHours) || 0.0;
-                const otPayout = Number((manualOt * hourlyRate).toFixed(2));
-                dailyWage = Math.max(0, Number((manualWage - otPayout).toFixed(2)));
-              } else {
-                dailyWage = manualWage;
+              dailyWage = Math.max(0, Number((manualWage - dayTravelPay).toFixed(2)));
+              if (!isWeekEndingDay) {
                 const dailyOtHours = Number(log.otHours) || 0.0;
                 weeklyOtPay += Number((dailyOtHours * hourlyRate).toFixed(2));
               }
             } else {
-              if (hours >= F && !forceHalfDay) {
-                dailyWage = dailyRate;
-                if (!isWeekEndingDay) {
-                  const dayOtPay = Number((otHours * hourlyRate).toFixed(2));
-                  weeklyOtPay += dayOtPay;
-                  dailyWage += dayOtPay;
-                }
-              } else if (hours >= h || forceHalfDay) {
-                const extraH = Math.max(0.0, Number((hours - h).toFixed(2)));
-                dailyWage = Number(((dailyRate * 0.5) + (extraH * hourlyRate)).toFixed(2));
-              } else {
-                dailyWage = Number((hours * hourlyRate).toFixed(2));
+              dailyWage = Number((hours * hourlyRate).toFixed(2));
+              if (!isWeekEndingDay && otHours > 0) {
+                weeklyOtPay += Number((otHours * hourlyRate).toFixed(2));
               }
             }
-            
+
             wage = dailyWage;
-            travelHours = Number(log.travelHours) || 0.0;
-            const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
-            weeklyTravelPay += Number((travelHours * travelRatio * hourlyRate).toFixed(2));
+            weeklyTravelPay += dayTravelPay;
             totalOtHours += otHours;
             totalTravelHours += travelHours;
             
