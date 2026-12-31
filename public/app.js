@@ -8431,7 +8431,7 @@ async function loadWeldersWeeklyReport() {
     let totalDetailedNetPayable = 0;
     payDetailedBody.innerHTML = '';
     reportData.forEach(w => {
-      totalDetailedNetPayable += w.totalWeeklyEarnings;
+      totalDetailedNetPayable += w.netPayable ?? w.totalWeeklyEarnings;
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><strong>${w.modeOfWork || "—"}</strong></td>
@@ -8457,8 +8457,8 @@ async function loadWeldersWeeklyReport() {
         <td>—</td>
         <td>—</td>
         <td>₹${Number(w.totalWeeklyEarnings).toFixed(2)}</td>
-        <td>₹0.00</td>
-        <td style="font-weight: 700; color: var(--color-success);">₹${Number(w.totalWeeklyEarnings).toFixed(2)}</td>
+        <td>₹${Number(w.advancePaid ?? 0).toFixed(2)}</td>
+        <td style="font-weight: 700; color: var(--color-success);">₹${Number(w.netPayable ?? w.totalWeeklyEarnings).toFixed(2)}</td>
         <td><strong>${w.company || "—"}</strong></td>
       `;
       payDetailedBody.appendChild(tr);

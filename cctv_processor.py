@@ -47,10 +47,8 @@ _GLOBAL_OPPOSITE_GRACE_SECONDS = 15.0
 
 _CUSTOM_FACE_MAPPINGS = {
     "akash_rana": "emp_2058",
-    "alex_gigi": "emp_2087",
     "anandhu_sunil": "emp_2029",
     "anish_kumar_mk": "emp_1796116985275",
-    "james_t_m": "emp_2038",
     "prasanth_em": "emp_2025",
     "ramees": "emp_1795696925228",
     "ramees_a": "emp_1795696925228",
@@ -115,8 +113,8 @@ _EVENT_SPOOL_LOCK = threading.Lock()
 _EVENT_SPOOL_THREAD_STARTED = False
 
 
-def _fetch_runtime_state(node_server="http://localhost:3000", fallback_sqlite_path=None):
-    """Fetch employees & today's IN/OUT states via loopback HTTP (cached 10s), SQLite RO fallback."""
+def _fetch_runtime_state(node_server="http://localhost:3000"):
+    """Fetch employees & today's IN/OUT states via loopback HTTP (cached 10s)."""
     now = time.time()
     with _RUNTIME_STATE_LOCK:
         if now - _RUNTIME_STATE_CACHE["ts"] < _RUNTIME_STATE_TTL and _RUNTIME_STATE_CACHE["employees"]:
@@ -137,28 +135,6 @@ def _fetch_runtime_state(node_server="http://localhost:3000", fallback_sqlite_pa
     except Exception:
         pass
 
-    if not fetched:
-        db_path = fallback_sqlite_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "attendance.db")
-        if os.path.exists(db_path):
-            try:
-                import sqlite3
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
-                try:
-                    for (raw_json,) in conn.execute("SELECT json FROM employees WHERE status IS NULL OR status != 'inactive'"):
-                        employees.append(json.loads(raw_json))
-                    for emp_id, status in conn.execute("SELECT employee_id, status FROM attendance_daily WHERE date = ?", (today,)):
-                        if status in ("checked-in", "late", "Late Check-in"):
-                            states[emp_id] = "in"
-                        elif status == "out-for-lunch":
-                            states[emp_id] = "lunch"
-                        elif status in ("completed", "Early Check-out"):
-                            states[emp_id] = "out"
-                    fetched = True
-                finally:
-                    conn.close()
-            except Exception as sql_err:
-                logger.debug(f"[Runtime State] SQLite RO fallback failed: {sql_err}")
-
     if fetched:
         with _RUNTIME_STATE_LOCK:
             _RUNTIME_STATE_CACHE["ts"] = now
@@ -171,51 +147,8 @@ def _fetch_runtime_state(node_server="http://localhost:3000", fallback_sqlite_pa
         return _RUNTIME_STATE_CACHE["employees"], _RUNTIME_STATE_CACHE["attendanceStates"]
 
 
-def _spool_cctv_event(url, payload):
-    """Persist failed CCTV event JSON atomically to disk so zero punches are ever lost."""
-    try:
-        os.makedirs(_EVENT_SPOOL_DIR, exist_ok=True)
-        did = str(payload.get("deliveryId") or uuid.uuid4().hex)
-        target = os.path.join(_EVENT_SPOOL_DIR, f"{did}.json")
-        tmp = f"{target}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"url": url, "payload": payload, "queuedAt": time.time()}, f)
-        os.replace(tmp, target)
-        logger.warning(f"[Event Spool] Queued undelivered event {did} ({payload.get('employee_id')}) on disk.")
-    except Exception as err:
-        logger.error(f"[Event Spool] Failed to persist event to disk: {err}")
-
-
-def _flush_event_spool_once():
-    if not os.path.isdir(_EVENT_SPOOL_DIR):
-        return
-    with _EVENT_SPOOL_LOCK:
-        files = sorted(
-            [f for f in os.listdir(_EVENT_SPOOL_DIR) if f.endswith(".json")],
-            key=lambda fn: os.path.getmtime(os.path.join(_EVENT_SPOOL_DIR, fn))
-        )
-    for fn in files[:20]:
-        fpath = os.path.join(_EVENT_SPOOL_DIR, fn)
-        try:
-            with open(fpath, "r", encoding="utf-8") as f:
-                entry = json.load(f)
-            url = entry.get("url")
-            payload = entry.get("payload")
-            if not url or not payload:
-                os.remove(fpath)
-                continue
-            resp = requests.post(url, json=payload, timeout=(3, 12))
-            if resp.status_code < 300 or resp.status_code in (400, 422):
-                os.remove(fpath)
-                logger.info(f"[Event Spool] Flushed {fn} (HTTP {resp.status_code}).")
-            else:
-                # Server error or transient — stop batch and retry next cycle
-                break
-        except (requests.Timeout, requests.ConnectionError):
-            break
-        except Exception as err:
-            logger.debug(f"[Event Spool] Error flushing {fn}: {err}")
-            break
+import cctv_queue
+_QUEUE_WAKE = threading.Event()
 
 
 def _ensure_event_spool_thread():
@@ -228,10 +161,11 @@ def _ensure_event_spool_thread():
     def _loop():
         while True:
             try:
-                _flush_event_spool_once()
+                cctv_queue.flush(_EVENT_SPOOL_DIR)
             except Exception:
-                pass
-            time.sleep(5.0)
+                logger.exception("CCTV retry failed")
+            _QUEUE_WAKE.wait(5)
+            _QUEUE_WAKE.clear()
 
     t = threading.Thread(target=_loop, name="cctv-event-spool", daemon=True)
     t.start()
@@ -1070,7 +1004,7 @@ class CCTVStreamProcessor(threading.Thread):
         self.node_server = node_server
         self.invert_direction = invert_direction
         self.ignore_roi = ignore_roi or []
-        self.data_json_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
+        _ensure_event_spool_thread()
         self._canonical_emp_cache = {}
         self._canonical_employees = []
         self._canonical_emp_mtime = None
@@ -2900,7 +2834,7 @@ class CCTVStreamProcessor(threading.Thread):
         # A missed return can leave an earlier OUT on file. Forward later verified
         # exits with their clips so the server can compare actual crossing times.
         if emp_id != 'unknown' and resolved_event == "entry":
-            att_state = get_employee_attendance_state(emp_id, getattr(self, "data_json_path", None))
+            att_state = get_employee_attendance_state(emp_id, None, node_server=self.node_server)
             if att_state == "in":
                 logger.info(f"[{self.name}] [Attendance State] Skipping duplicate check-in for {emp_id} -- already checked in (awaiting check-out).")
                 return
@@ -3122,26 +3056,8 @@ class CCTVStreamProcessor(threading.Thread):
             'raw_face_base64': raw_face_base64,
             'video_url': video_url
         }
-        try:
-            for attempt in range(3):
-                try:
-                    resp = requests.post(url, json=payload, timeout=(3, 12))
-                    if resp.status_code < 500 or attempt == 2:
-                        if resp.status_code >= 500:
-                            _spool_cctv_event(url, payload)
-                            return
-                        resp.raise_for_status()
-                        result = resp.json()
-                        logger.info(f"[{self.name}] Attendance response: {result.get('status', 'recorded')}")
-                        return
-                except (requests.Timeout, requests.ConnectionError):
-                    if attempt == 2:
-                        _spool_cctv_event(url, payload)
-                        return
-                time.sleep(2 ** attempt)
-        except Exception as e:
-            logger.error(f"[{self.name}] Failed to report attendance to Node server: {e}")
-            _spool_cctv_event(url, payload)
+        cctv_queue.enqueue(_EVENT_SPOOL_DIR, url, payload)
+        _QUEUE_WAKE.set()
 
     def detect_motion_and_track(self, frame, now):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

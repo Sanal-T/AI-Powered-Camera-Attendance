@@ -1,0 +1,46 @@
+const assert = require('node:assert/strict');
+require('dotenv').config();
+(async()=>{
+const client = new (require('pg').Client)({connectionString:process.env.ATTENDANCE_DATABASE_URL});
+await client.connect();
+const schema = 'verify_'+Date.now();
+await client.query('CREATE SCHEMA '+schema);
+process.env.PGOPTIONS='-c search_path='+schema;
+const fs = require('node:fs');
+const path = require('node:path');
+const root = fs.mkdtempSync(path.join(__dirname,'backups','rehearsal-'));
+fs.mkdirSync(path.join(root,'data'));
+fs.mkdirSync(path.join(root,'backups','pre_overhaul_2026-12-31'),{recursive:true});
+for(const file of ['database.js','postgres_store.js','data.json','backups/pre_overhaul_2026-12-31/data.json','backups/salary-review-20261231.json']){
+  if(fs.existsSync(file)) fs.copyFileSync(file,path.join(root,file));
+}
+const db = require(path.join(root,'database.js'));
+const d = db.read();
+assert.equal(d.quarantinedAttendance.length,20);
+assert.deepEqual(d.payroll,require(path.join(root,'data.json')).payroll);
+assert(db.getWeldersWeekEndDates().includes('2026-12-26'));
+const rows = db.getWeldersWeeklyReportData('2026-12-26');
+console.log('weekly',rows.length,rows.reduce((n,r)=>n+r.totalHours,0));
+assert(rows.every(w=>Number.isFinite(w.netPayable)));
+d.settings.test = true;
+const delivery = 'b'.repeat(32);
+db.writeAtomic(d,false,delivery);
+assert(db.pg.request('received',delivery));
+assert(db.pg.request('reload').settings.test);
+console.log('verified',d.attendance.length,d.payroll.length);
+const week = db.getWeldersWeeklyReportData('2026-12-19');
+console.log('Dec 19 hours',week.reduce((n,w)=>n+w.totalHours,0));
+const worker = db.pg.worker;
+await worker.terminate();
+const Store = require('./postgres_store');
+const restored = new Store();
+const reloaded = restored.request('open');
+assert.deepEqual(reloaded.payroll,d.payroll);
+assert.equal(reloaded.settings.test,true);
+assert(restored.request('received',delivery));
+console.log('Reconnect and delivery replay check passed');
+await restored.worker.terminate();
+await client.query('DROP SCHEMA '+schema+' CASCADE');
+await client.end();
+process.exit(0);
+})().catch(e=>{console.error(e.message,e.stack.split('\n')[1]);process.exit(1)});

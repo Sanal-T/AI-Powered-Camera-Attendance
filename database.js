@@ -3,7 +3,8 @@ const path = require('path');
 const XLSX = require('xlsx');
 const { randomUUID } = require('node:crypto');
 const { Worker, isMainThread, workerData } = require('node:worker_threads');
-const { SqliteStore } = require('./sqlite_store');
+require('dotenv').config({path:path.join(__dirname,'.env')});
+const PostgresStore = require('./postgres_store');
 
 const DB_PATH = path.join(__dirname, 'data.json');
 const BACKUPS_DIR = path.join(__dirname, 'backups');
@@ -72,8 +73,17 @@ const DEFAULT_DB = {
 class Database {
   constructor() {
     this.dbCache = null;
-    this.sqlite = new SqliteStore();
-    this.useSqlite = true;
+    const cluster = path.join(__dirname, 'attendance-pg');
+    if (fs.existsSync(cluster) && process.env.ATTENDANCE_DATABASE_URL?.includes('@127.0.0.1:55432/')) {
+      const ctl = path.join(process.env.ProgramFiles, 'PostgreSQL', '16', 'bin', 'pg_ctl.exe');
+      const {spawnSync,execFileSync} = require('node:child_process');
+      const opts = {windowsHide:true,stdio:'ignore'};
+      const ready = path.join(path.dirname(ctl), 'pg_isready.exe');
+      if (spawnSync(ready,['-h','127.0.0.1','-p','55432','-U','attendance'],opts).status === 2) {
+        execFileSync(ctl,['start','-D',cluster,'-l',path.join(cluster,'server.log'),'-w'],opts);
+      }
+    }
+    this.pg = new PostgresStore();
     this.isSyncingExcel = false;
     this.pendingExcelSync = false;
     this.isBatching = false;
@@ -84,8 +94,7 @@ class Database {
     this.lastBackupTime = Date.now();
     this.init();
 
-    process.on('beforeExit', () => this.flushToDiskSync());
-    process.on('exit', () => this.flushToDiskSync());
+
   }
 
   startTransaction() {
@@ -96,7 +105,15 @@ class Database {
     console.log("[Database] Started batch update transaction (in-memory caching active).");
   }
 
-  commitTransaction() {
+  rollbackTransaction() {
+    this.transactionDepth = 0;
+    this.isBatching = false;
+    this.batchDb = null;
+    this.dbCache = null;
+    this.dbCache = this.pg.request('reload');
+  }
+
+  commitTransaction(deliveryId) {
     if (this.transactionDepth > 0) {
       this.transactionDepth--;
     }
@@ -104,7 +121,7 @@ class Database {
       this.isBatching = false;
       const db = this.batchDb;
       this.batchDb = null;
-      this.writeAtomic(db);
+      this.writeAtomic(db, false, deliveryId);
       console.log("[Database] Committed batch update transaction (disk write finalized).");
       this.syncToExcelAsync();
     }
@@ -116,46 +133,60 @@ class Database {
       fs.mkdirSync(BACKUPS_DIR, { recursive: true });
     }
 
-    // Prefer SQLite (WAL mode) as primary source of truth.
-    // Auto-migrate from legacy data.json on first boot if SQLite has not yet been seeded.
-    try {
-      this.sqlite.open();
-      if (this.sqlite.hasData()) {
-        this.dbCache = this.sqlite.loadAll();
-        console.log(`[Database Init] Loaded SQLite WAL store (${this.dbCache.employees.length} employees, ${this.dbCache.attendance.length} attendance rows).`);
-      } else if (fs.existsSync(DB_PATH)) {
-        const legacy = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-        (legacy.cctvCameras || []).forEach(c => {
-          if (c && typeof c.source === 'string' && c.source.includes('subtype=1')) {
-            c.source = c.source.replace('subtype=1', 'subtype=0');
+    if (!process.env.ATTENDANCE_DATABASE_URL) throw Error('Missing ATTENDANCE_DATABASE_URL');
+    this.dbCache = this.pg.request('open');
+    const marker = path.join(__dirname, 'data', 'postgres-migrated');
+    if (!this.dbCache) {
+      if (fs.existsSync(marker)) throw Error('Empty PostgreSQL after cutover. Restore backup before starting.');
+      const backup = path.join(BACKUPS_DIR, 'pre-postgres-' + Date.now() + '.json');
+      fs.copyFileSync(DB_PATH, backup, fs.constants.COPYFILE_EXCL);
+      const source = fs.readFileSync(backup);
+      this.dbCache = JSON.parse(source);
+      this.applySalaryPlan();
+      const audit = JSON.parse(fs.readFileSync(path.join(BACKUPS_DIR, 'pre_overhaul_2026-12-31', 'data.json')));
+      const suspect = new Set(audit.attendance.filter(a => /^(2012|2016|2027)-/.test(a.date))
+        .map(a => JSON.stringify([a.id,a.employeeId,a.date])));
+      this.dbCache.quarantinedAttendance = [];
+      this.dbCache.attendance = this.dbCache.attendance.filter(row => {
+        if (!suspect.has(JSON.stringify([row.id,row.employeeId,row.date]))) return true;
+        this.dbCache.quarantinedAttendance.push(row);
+        return false;
+      });
+      if (!source.equals(fs.readFileSync(DB_PATH))) throw Error('Legacy database changed during migration');
+      this.pg.request('migrate',this.dbCache);
+      console.log('Verified PostgreSQL migration from',backup);
+    }
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker,new Date().toISOString());
+    this.finishInit();
+  }
+
+  applySalaryPlan() {
+    const planPath = path.join(BACKUPS_DIR, 'salary-review-20261231.json');
+    if (fs.existsSync(planPath)) {
+      try {
+        const raw = fs.readFileSync(planPath);
+        const digest = require('node:crypto').createHash('sha256').update(raw).digest('hex');
+        if (digest !== '1602133b9e68237a9e35e7fce6e80750eab45b568eda69534c067d4ce26fd1f4') return;
+        const employees = this.dbCache.employees.map(employee => ({ ...employee }));
+        for (const row of JSON.parse(raw)) {
+          const matches = employees.filter(e => e.id === row.id);
+          const employee = matches[0];
+          if (matches.length !== 1 || employee.name !== row.name || String(employee.userId) !== row.userId ||
+              Object.entries(row.before).some(([key, value]) => (employee[key] ?? null) !== value)) {
+            throw new Error('Salary source changed for ' + row.name);
           }
-        });
-        this.sqlite.syncAll(legacy, true);
-        this.dbCache = this.sqlite.loadAll();
-        console.log(`[Database Init] Migrated legacy data.json into SQLite WAL store (${this.dbCache.attendance.length} attendance rows).`);
-      } else {
-        this.dbCache = DEFAULT_DB;
-        this.sqlite.syncAll(DEFAULT_DB, true);
-      }
-    } catch (sqliteErr) {
-      console.error("[Database Init] SQLite init failed, falling back to legacy JSON:", sqliteErr);
-      this.useSqlite = false;
-      if (!fs.existsSync(DB_PATH)) {
-        this.dbCache = DEFAULT_DB;
-        this.writeAtomic(DEFAULT_DB);
-      } else {
-        try {
-          this.dbCache = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-        } catch (err) {
-          console.error("Corrupted database file. Attempting recovery from backups...", err);
-          if (!this.recoverFromBackup()) {
-            this.dbCache = DEFAULT_DB;
-            this.writeAtomic(DEFAULT_DB);
-          }
+          Object.assign(employee, row.after);
         }
+        const updated = { ...this.dbCache, employees };
+        this.dbCache = updated;
+        console.log('[Database] Applied nine verified salary updates.');
+      } catch (err) {
+        throw err;
       }
     }
+  }
 
+  finishInit() {
     // Auto-seed exactly the 12 user-provided calendar holidays if missing, empty, or outdated
     const db = this.read();
     if (!db.holidays || db.holidays.length === 0 || db.holidays.some(h => h.name === "Mannam Jayanthi" || h.name === "Maundy Thursday")) {
@@ -195,133 +226,35 @@ class Database {
     if (this.dbCache) {
       return this.dbCache;
     }
-    try {
-      const data = fs.readFileSync(DB_PATH, 'utf8');
-      this.dbCache = JSON.parse(data);
-      return this.dbCache;
-    } catch (err) {
-      console.error("Error reading database:", err);
-      return DEFAULT_DB;
-    }
+    throw Error('PostgreSQL cache unavailable');
   }
 
-  // Write DB atomically to prevent corruption
-  // Cache is updated synchronously (instant reads), file write is debounced and async (non-blocking).
-  writeAtomic(data, immediate = false) {
-    this.dbCache = data; // Update in-memory cache immediately — reads are instant
+  writeAtomic(data, immediate = false, deliveryId) {
+    this.dbCache = data;
     if (this.isBatching) {
       this.batchDb = data;
       return true;
     }
-
-    if (immediate) {
-      if (this.saveTimeout) {
-        clearTimeout(this.saveTimeout);
-        this.saveTimeout = null;
-      }
-      this.flushToDiskSync();
-      return true;
+    try {
+      this.pg.request('save', data, deliveryId);
+    } catch (err) {
+      this.dbCache = null;
+      this.dbCache = this.pg.request('reload');
+      throw err;
     }
-
-    // Debounce disk writes to at most once per 1000ms
-    if (!this.saveTimeout) {
-      this.saveTimeout = setTimeout(() => {
-        this.saveTimeout = null;
-        this.flushToDisk();
-      }, 1000);
+    if (Date.now() - this.lastBackupTime > 3600000) {
+      this.lastBackupTime = Date.now();
+      this.createBackup(data);
     }
-
     return true;
   }
 
-  flushToDisk() {
-    if (!this.dbCache) return;
-    if (this.useSqlite) {
-      try {
-        this.sqlite.syncAll(this.dbCache, false);
-        const now = Date.now();
-        if (now - this.lastBackupTime > 3600000) {
-          this.lastBackupTime = now;
-          this.createBackup(this.dbCache);
-        }
-      } catch (err) {
-        console.error("SQLite WAL flush failed:", err);
-      }
-      return;
-    }
-    if (this.isSaving) {
-      this.pendingSave = true;
-      return;
-    }
-    this.isSaving = true;
+  flushToDiskSync() { return this.writeAtomic(this.dbCache); }
+  flushToDisk() { return this.flushToDiskSync(); }
 
-    const tempPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
-    const serialized = JSON.stringify(this.dbCache);
-
-    fs.writeFile(tempPath, serialized, 'utf8', (err) => {
-      if (err) {
-        console.error("Atomic database write failed:", err);
-        this.isSaving = false;
-        return;
-      }
-
-      fs.rename(tempPath, DB_PATH, (renameErr) => {
-        this.isSaving = false;
-        if (renameErr) {
-          console.error("Atomic database rename failed:", renameErr.message);
-          try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
-        }
-
-        const now = Date.now();
-        if (now - this.lastBackupTime > 3600000) {
-          this.lastBackupTime = now;
-          this.createBackup(this.dbCache);
-        }
-
-        if (this.pendingSave) {
-          this.pendingSave = false;
-          this.flushToDisk();
-        }
-      });
-    });
-  }
-
-  flushToDiskSync() {
-    if (!this.dbCache) return;
-    if (this.useSqlite) {
-      try {
-        this.sqlite.syncAll(this.dbCache, false);
-      } catch (err) {
-        console.error("SQLite WAL sync write failed:", err);
-      }
-      return;
-    }
-    try {
-      const tempPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
-      const serialized = JSON.stringify(this.dbCache);
-      fs.writeFileSync(tempPath, serialized, 'utf8');
-      fs.renameSync(tempPath, DB_PATH);
-    } catch (err) {
-      console.error("Atomic database sync write failed:", err);
-    }
-  }
-
-  // Create a database backup file (SQLite VACUUM INTO snapshot when on SQLite)
   createBackup(data) {
     try {
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      if (this.useSqlite) {
-        const backupPath = path.join(BACKUPS_DIR, `attendance-${timestamp}.db`);
-        this.sqlite.backupTo(backupPath);
-        const dbFiles = fs.readdirSync(BACKUPS_DIR)
-          .filter(f => f.startsWith('attendance-') && f.endsWith('.db'))
-          .map(f => ({ path: path.join(BACKUPS_DIR, f), time: fs.statSync(path.join(BACKUPS_DIR, f)).mtime }))
-          .sort((a, b) => b.time - a.time);
-        for (let i = 5; i < dbFiles.length; i++) {
-          try { fs.unlinkSync(dbFiles[i].path); } catch (e) {}
-        }
-        return;
-      }
       const backupPath = path.join(BACKUPS_DIR, `data-${timestamp}.json`);
       fs.writeFileSync(backupPath, JSON.stringify(data), 'utf8');
       
@@ -342,9 +275,6 @@ class Database {
   }
 
   getPunchesBySource(source, options = {}) {
-    if (this.useSqlite) {
-      return this.sqlite.getPunchesBySource(source, options);
-    }
     const db = this.read();
     const empById = new Map((db.employees || []).map(e => [e.id, e]));
     const rows = [];
@@ -445,30 +375,6 @@ class Database {
   }
 
   // Recover from latest backup if main db corrupted
-  recoverFromBackup() {
-    try {
-      if (!fs.existsSync(BACKUPS_DIR)) return false;
-      const files = fs.readdirSync(BACKUPS_DIR)
-        .map(f => ({ name: f, path: path.join(BACKUPS_DIR, f), time: fs.statSync(path.join(BACKUPS_DIR, f)).mtime }))
-        .sort((a, b) => b.time - a.time);
-
-      for (const file of files) {
-        try {
-          const raw = fs.readFileSync(file.path, 'utf8');
-          const parsed = JSON.parse(raw);
-          this.writeAtomic(parsed);
-          console.log(`Recovered database from backup: ${file.name}`);
-          return true;
-        } catch (e) {
-          // Keep trying older backups
-        }
-      }
-    } catch (err) {
-      console.error("Backup recovery failed:", err);
-    }
-    return false;
-  }
-
   toTitleCase(name) {
     if (!name) return "";
     return name
@@ -1013,12 +919,12 @@ class Database {
       return { skipped: true, monthStr, updated: 0 };
     }
 
-    if (fs.existsSync(DB_PATH)) {
+    if (db) {
       try {
         if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const backupPath = path.join(backupDir, `data_pre_${monthStr}_pay_recalc_${stamp}.json`);
-        fs.copyFileSync(DB_PATH, backupPath);
+        fs.writeFileSync(backupPath, JSON.stringify(db), {flag:'wx'});
         console.log(`[Database] Pre-recalc backup saved to ${backupPath}`);
       } catch (bakErr) {
         console.error('[Database] Aborting pay recalculation because backup failed:', bakErr.message);
@@ -1296,7 +1202,7 @@ class Database {
       }
     }
 
-    this.writeAtomic(db);
+    this.writeAtomic(db, false, event.id.match(/^cctv_log_([a-f0-9]{32})$/)?.[1]);
     return event;
   }
 
@@ -2842,6 +2748,7 @@ class Database {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return null;
     const d = new Date(`${dateStr}T00:00:00Z`);
     if (isNaN(d.getTime())) return null;
+    const holidays = this.read().holidays || [];
     // Walk forward up to 7 days to find the payroll ending day:
     // 1st/3rd/5th Saturday, or Friday immediately before a 2nd/4th Saturday.
     for (let offset = 0; offset <= 7; offset++) {
@@ -2850,14 +2757,14 @@ class Database {
       const dow = candidate.getUTCDay();
       if (dow === 6) {
         const satIndex = Math.ceil(candidate.getUTCDate() / 7);
-        if (satIndex === 1 || satIndex === 3 || satIndex === 5) {
+        if (satIndex % 2 || holidays.some(h => h.date === new Date(candidate.getTime()-86400000).toISOString().slice(0,10))) {
           return candidate.toISOString().slice(0, 10);
         }
       } else if (dow === 5) {
         const nextSat = new Date(candidate.getTime());
         nextSat.setUTCDate(nextSat.getUTCDate() + 1);
         const satIndex = Math.ceil(nextSat.getUTCDate() / 7);
-        if (satIndex !== 1 && satIndex !== 3 && satIndex !== 5) {
+        if (!(satIndex % 2) && !holidays.some(h => h.date === candidate.toISOString().slice(0,10))) {
           return candidate.toISOString().slice(0, 10);
         }
       }
@@ -2867,10 +2774,10 @@ class Database {
 
   getWeldersWeekEndDates(db = null) {
     if (!db) db = this.read();
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getLocalDateString();
     const welderIds = new Set(
       (db.employees || [])
-        .filter(e => e && e.status !== 'inactive' && e.modeOfWork && e.modeOfWork.toLowerCase().includes('welder'))
+        .filter(e => e && e.status === 'active' && /welder/i.test([e.modeOfWork, e.designation].join(' ')))
         .map(e => e.id)
     );
     const weekEnds = new Set();
@@ -2896,7 +2803,7 @@ class Database {
   getWeldersWeeklyReportData(fridayDateStr, db = null, options = {}) {
     if (!db) db = this.read();
     const settings = this.getSettings();
-    const includeOfficeWelders = Boolean(options && options.includeOffice);
+    const includeOfficeWelders = options.includeOffice !== false;
     
     const fridayDate = new Date(`${fridayDateStr}T00:00:00Z`);
     const isSat = fridayDate.getUTCDay() === 6;
@@ -2911,7 +2818,7 @@ class Database {
     }
     
     const welders = (db.employees || []).filter(e => {
-      if (!e || e.status === 'inactive') return false;
+      if (!e || e.status !== 'active') return false;
       const mode = String(e.modeOfWork || '').toLowerCase();
       if (mode.includes('welder')) return true;
       if (includeOfficeWelders && String(e.designation || '').toLowerCase().includes('welder')) return true;
@@ -3047,9 +2954,18 @@ class Database {
       
       const totalWage = dailyDetails.reduce((sum, d) => sum + (Number(d.wage) || 0), 0);
       const totalWeeklyEarnings = Number((totalWage + weeklyTravelPay).toFixed(2));
+      // Charge each monthly advance once, in the week containing month end.
+      const advancePaid = (db.payroll || []).reduce((sum, row) => {
+        if (row.employeeId !== welder.id || !row.salaryAdvance) return sum;
+        const [year, month] = row.month.split('-').map(Number);
+        const end = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+        return sum + (this.getPayrollWeekEndDate(end) === fridayDateStr ? Number(row.salaryAdvance) : 0);
+      }, 0);
       const weeklyRegularWage = Number((totalWage - weeklyOtPay).toFixed(2));
       
       return {
+        advancePaid,
+        netPayable: Number((totalWeeklyEarnings - advancePaid).toFixed(2)),
         welderId: welder.userId,
         welderName: welder.name,
         dailyRate: welder.dailyRate,
@@ -3100,7 +3016,9 @@ class Database {
           "Weekly Regular Wage (₹)": w.weeklyRegularWage,
           "Weekly Overtime Pay (₹)": w.weeklyOtPay,
           "Weekly Travel Pay (₹)": w.weeklyTravelPay,
-          "Total Weekly Earnings (₹)": w.totalWeeklyEarnings
+          "Total Weekly Earnings (₹)": w.totalWeeklyEarnings,
+          "Advance Paid (₹)": w.advancePaid,
+          "Net Payable (₹)": w.netPayable
         });
       });
     });

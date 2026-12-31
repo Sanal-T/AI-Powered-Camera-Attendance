@@ -30,6 +30,7 @@
     "exif-parser": "^0.1.12",
     "express": "^4.19.2",
     "heic-convert": "^2.1.0",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.3",
     "socket.io": "^4.7.5",
     "tesseract.js": "^7.0.0",

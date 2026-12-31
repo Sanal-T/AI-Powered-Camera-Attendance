@@ -1,6 +1,21 @@
 'use strict';
 const { spawn } = require('child_process');
 
+const fs = require('node:fs');
+const path = require('node:path');
+
+function logOutput(name, data, stream) {
+  const file = path.join(__dirname, name);
+  try {
+    if (fs.existsSync(file) && fs.statSync(file).size > 32 * 1024 * 1024) {
+      fs.renameSync(file, file + '.1');
+    }
+    fs.appendFileSync(file, data);
+  } catch (error) {
+    stream.write(data);
+  }
+}
+
 let restartCount = 0;
 let lastRestartTime = 0;
 
@@ -36,14 +51,14 @@ function startServer() {
   }
 
   child.stdout.on('data', (data) => {
-    try { process.stdout.write(data); } catch (e) {}
+    logOutput('server_stdout.log', data, process.stdout);
   });
   child.stdout.on('error', (err) => {
     console.error('[Supervisor] child.stdout error:', err.message);
   });
 
   child.stderr.on('data', (data) => {
-    try { process.stderr.write(data); } catch (e) {}
+    logOutput('server_stderr.log', data, process.stderr);
   });
   child.stderr.on('error', (err) => {
     console.error('[Supervisor] child.stderr error:', err.message);
