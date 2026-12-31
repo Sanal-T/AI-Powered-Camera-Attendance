@@ -843,15 +843,17 @@ class Database {
     const isOfficeStaff = employee.modeOfWork && employee.modeOfWork.toLowerCase().trim() === 'office staff';
     const isEligible = employee.otEligible !== undefined ? (employee.otEligible === true || employee.otEligible === 'true') : !isOfficeStaff;
     const isAutoClosed = !!(record && record.autoCheckedOut);
-    
+    const travelHours = Math.max(0, Number(record?.travelHours) || 0);
+    const travelPaidRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+    const travelPay = travelHours * travelPaidRatio * hourlyRate;
+
     const forceHalfDay = record && record.status === 'half-day leave';
     if (totalHours >= F && !forceHalfDay) {
-      // Full Day + Overtime
+      // Full Day + Overtime metadata
       isFullDay = true;
       regularHours = F;
       if (!isEligible || isAutoClosed) {
         otHours = 0.0;
-        calculatedWage = dailyRate;
       } else {
         const exactOT = totalHours - overtimeBaseHours;
         const graceHours = (Number(employee.otGraceMinutes) || 0) / 60;
@@ -868,23 +870,28 @@ class Database {
         } else {
           otHours = 0.0;
         }
-        calculatedWage = Number((dailyRate + (otHours * hourlyRate)).toFixed(2));
       }
     } else if (totalHours >= h || forceHalfDay) {
-      // Half Day + Extra Hours
+      // Half Day + Extra Hours metadata
       isHalfDay = true;
       regularHours = h;
-      if (!isEligible) {
-        extraHours = 0.0;
-        calculatedWage = Number((dailyRate * 0.5).toFixed(2));
-      } else {
+      if (isEligible) {
         extraHours = Math.max(0.0, Number((totalHours - h).toFixed(2)));
-        calculatedWage = Number(((dailyRate * 0.5) + (extraHours * hourlyRate)).toFixed(2));
       }
     } else {
-      // Under Half-Day (Hourly rate)
+      // Under Half-Day
       regularHours = totalHours;
-      calculatedWage = Number((totalHours * hourlyRate).toFixed(2));
+    }
+
+    if (isEligible) {
+      // Hourly pay * total hours (including overtime) + travel time at travelPaidRatio (default 0.5)
+      calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
+    } else if (isFullDay) {
+      calculatedWage = Number((dailyRate + travelPay).toFixed(2));
+    } else if (isHalfDay) {
+      calculatedWage = Number(((dailyRate * 0.5) + travelPay).toFixed(2));
+    } else {
+      calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
     }
     
     return {
@@ -897,6 +904,63 @@ class Database {
       isFullDay,
       calculatedWage
     };
+  }
+
+  recalculateMonthCalculatedPay(monthStr = '2026-12', options = {}) {
+    const { force = false, backupDir = BACKUPS_DIR } = options;
+    const db = this.read();
+    if (!db.settings) db.settings = {};
+    const flagKey = `payRecalculatedAt_${monthStr}`;
+    if (!force && db.settings[flagKey]) {
+      return { skipped: true, monthStr, updated: 0 };
+    }
+
+    if (fs.existsSync(DB_PATH)) {
+      try {
+        if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = path.join(backupDir, `data_pre_${monthStr}_pay_recalc_${stamp}.json`);
+        fs.copyFileSync(DB_PATH, backupPath);
+        console.log(`[Database] Pre-recalc backup saved to ${backupPath}`);
+      } catch (bakErr) {
+        console.error('[Database] Aborting pay recalculation because backup failed:', bakErr.message);
+        return { skipped: true, error: bakErr.message, updated: 0 };
+      }
+    }
+
+    const empMap = new Map((db.employees || []).map(e => [e.id, e]));
+    let updated = 0;
+    let skippedManual = 0;
+    let unchanged = 0;
+
+    for (const rec of (db.attendance || [])) {
+      if (!rec || !rec.date || !rec.date.startsWith(monthStr)) continue;
+      if (rec.isManualOverride) {
+        skippedManual++;
+        continue;
+      }
+      if (!rec.checkIn || !rec.checkOut || rec.status === 'absent' || rec.status === 'leave') {
+        continue;
+      }
+      const emp = empMap.get(rec.employeeId);
+      if (!emp) continue;
+
+      const math = this.calculateShift(emp, rec.checkIn, rec.checkOut, rec);
+      const oldWage = Number(rec.calculatedWage) || 0;
+      const newWage = Number(math.calculatedWage) || 0;
+      if (Math.abs(oldWage - newWage) > 0.009) {
+        rec.calculatedWage = newWage;
+        updated++;
+      } else {
+        unchanged++;
+      }
+    }
+
+    db.settings[flagKey] = new Date().toISOString();
+    this.writeAtomic(db, true);
+    this.syncToExcelAsync();
+    console.log(`[Database] Recalculated ${monthStr} pay: ${updated} updated, ${unchanged} unchanged, ${skippedManual} manual overrides preserved.`);
+    return { skipped: false, monthStr, updated, unchanged, skippedManual };
   }
 
   // Get raw records in database
@@ -2518,6 +2582,9 @@ class Database {
         amount = Number((actualSalary * (workingDays / stdWorkingDays)).toFixed(2));
       }
       
+      const isEmpOtEligible = emp.otEligible !== undefined ? (emp.otEligible === true || emp.otEligible === 'true') : !isOfficeStaff;
+      const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+
       let F = 8.0;
       const { shiftStart, shiftEnd } = this.getEmployeeShiftForDate(emp, null);
       if (shiftStart && shiftEnd) {
@@ -2533,10 +2600,10 @@ class Database {
         }
       }
       const hourlyRate = Number(emp.hourlyRate) || Number((dailyRate / F).toFixed(2)) || 0.0;
-      
+
       // OT Hours: Sum of otHours from logs (unless overridden)
       let defaultOtHours = 0.0;
-      if (!isOfficeStaff) {
+      if (isEmpOtEligible) {
         empLogs.forEach(log => {
           if (log.status === 'completed' && log.otHours > 0) {
             defaultOtHours += Number(log.otHours);
@@ -2548,6 +2615,25 @@ class Database {
       const otPayout = isDailyWageWorker
         ? Number((otHours * hourlyRate).toFixed(2))
         : Number((otHours * hourlyRate * overtimeRateMultiplier).toFixed(2));
+
+      // Align non-fixed daily wage workers' earned work pay with hourlyRate * totalHours
+      const isSalaryFixed = (emp.fixedSalary === true || emp.fixedSalary === 'true' || emp.salaryLocked === true);
+      if (isDailyWageWorker && !isSalaryFixed && adj.lopDays === undefined) {
+        let totalWorkPaySum = 0.0;
+        empLogs.forEach(log => {
+          const isPresentLog = log.status === 'completed' || (log.status === 'checked-in' && log.checkOut) || (log.status === 'late' && log.checkIn && log.checkOut) || log.status === 'Late Check-in' || log.status === 'Early Check-out' || log.status === 'half-day leave';
+          if (!isPresentLog) return;
+          const hrsWorked = log.status === 'absent' || log.status === 'leave' ? 0.0 : Number(((log.duration || 0) / 60).toFixed(2));
+          const logTravelPay = Number(((Number(log.travelHours) || 0) * travelRatio * hourlyRate).toFixed(2));
+          if (log.isManualOverride) {
+            totalWorkPaySum += Math.max(0, Number(log.calculatedWage || 0) - logTravelPay);
+          } else {
+            totalWorkPaySum += Number((hrsWorked * hourlyRate).toFixed(2));
+          }
+        });
+        const baseOtPayout = Number((defaultOtHours * hourlyRate).toFixed(2));
+        amount = Number(Math.max(0, totalWorkPaySum - baseOtPayout).toFixed(2));
+      }
       
       // Travel Time Hours
       let defaultTravelHours = 0.0;
@@ -2557,7 +2643,6 @@ class Database {
         }
       });
       const travelTimeHours = adj.travelTimeHours !== undefined ? Number(adj.travelTimeHours) : Number(defaultTravelHours.toFixed(2));
-      const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
       const travelTimePayout = Number((travelTimeHours * travelRatio * hourlyRate).toFixed(2));
       
       // Extra Days
@@ -2693,10 +2778,7 @@ class Database {
             otHours = actualOtHours;
             
             const dailyRate = Number(welder.dailyRate) || 0.0;
-            const hourlyRate = Number(welder.hourlyRate) || 0.0;
-            
             let F = 8.0;
-            let h = 4.0;
             const { shiftStart, shiftEnd } = this.getEmployeeShiftForDate(welder, log.date);
             if (shiftStart && shiftEnd) {
               try {
@@ -2706,44 +2788,31 @@ class Database {
                 if (shiftMinutes < 0) shiftMinutes += 24 * 60;
                 const shiftHours = shiftMinutes / 60;
                 F = shiftHours >= 9.0 ? shiftHours - 1.0 : shiftHours;
-                h = F / 2.0;
               } catch(e) {}
             }
-            
+            const hourlyRate = Number(welder.hourlyRate) || (F > 0 && dailyRate > 0 ? Number((dailyRate / F).toFixed(2)) : 0.0);
+
+            travelHours = Number(log.travelHours) || 0.0;
+            const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+            const dayTravelPay = Number((travelHours * travelRatio * hourlyRate).toFixed(2));
+
             let dailyWage = 0.0;
-            const forceHalfDay = log.status === 'half-day leave';
-            
             if (log.isManualOverride) {
               const manualWage = Number(log.calculatedWage) || 0.0;
-              if (isWeekEndingDay) {
-                const manualOt = Number(log.otHours) || 0.0;
-                const otPayout = Number((manualOt * hourlyRate).toFixed(2));
-                dailyWage = Math.max(0, Number((manualWage - otPayout).toFixed(2)));
-              } else {
-                dailyWage = manualWage;
+              dailyWage = Math.max(0, Number((manualWage - dayTravelPay).toFixed(2)));
+              if (!isWeekEndingDay) {
                 const dailyOtHours = Number(log.otHours) || 0.0;
                 weeklyOtPay += Number((dailyOtHours * hourlyRate).toFixed(2));
               }
             } else {
-              if (hours >= F && !forceHalfDay) {
-                dailyWage = dailyRate;
-                if (!isWeekEndingDay) {
-                  const dayOtPay = Number((otHours * hourlyRate).toFixed(2));
-                  weeklyOtPay += dayOtPay;
-                  dailyWage += dayOtPay;
-                }
-              } else if (hours >= h || forceHalfDay) {
-                const extraH = Math.max(0.0, Number((hours - h).toFixed(2)));
-                dailyWage = Number(((dailyRate * 0.5) + (extraH * hourlyRate)).toFixed(2));
-              } else {
-                dailyWage = Number((hours * hourlyRate).toFixed(2));
+              dailyWage = Number((hours * hourlyRate).toFixed(2));
+              if (!isWeekEndingDay && otHours > 0) {
+                weeklyOtPay += Number((otHours * hourlyRate).toFixed(2));
               }
             }
-            
+
             wage = dailyWage;
-            travelHours = Number(log.travelHours) || 0.0;
-            const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
-            weeklyTravelPay += Number((travelHours * travelRatio * hourlyRate).toFixed(2));
+            weeklyTravelPay += dayTravelPay;
             totalOtHours += otHours;
             totalTravelHours += travelHours;
             

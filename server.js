@@ -6874,6 +6874,13 @@ server.listen(PORT, () => {
   console.log(`  Use PM2 to keep the server alive: npm install -g pm2 && pm2 start server.js --name attendance`);
   console.log(``);
   
+  // Apply one-time December 2026 pay formula recalculation safely on boot
+  try {
+    database.recalculateMonthCalculatedPay('2026-12');
+  } catch (recalcErr) {
+    console.error('[Startup] December 2026 pay recalculation error:', recalcErr.message);
+  }
+
   // Start WhatsApp Client integration
   whatsapp.initialize();
 

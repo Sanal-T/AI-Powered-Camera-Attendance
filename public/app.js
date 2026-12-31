@@ -4386,13 +4386,15 @@ function updateCalculatedHoursAndWage() {
       const forceHalfDay = status === 'half-day leave';
       const isOfficeStaff = employee.modeOfWork && employee.modeOfWork.toLowerCase().trim() === 'office staff';
       const isEligible = employee.otEligible !== undefined ? (employee.otEligible === true || employee.otEligible === 'true') : !isOfficeStaff;
+      const travelHours = Math.max(0, Number(document.getElementById('att-travel-hours')?.value || 0.0));
+      const travelPaidRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+      const travelPay = travelHours * travelPaidRatio * hourlyRate;
 
       if (totalHours >= F && !forceHalfDay) {
         isFullDay = true;
         regularHours = F;
         if (!isEligible) {
           otHours = 0.0;
-          calculatedWage = dailyRate;
         } else {
           const exactOT = totalHours - overtimeBaseHours;
           const graceHours = (Number(employee.otGraceMinutes) || 0) / 60;
@@ -4409,21 +4411,25 @@ function updateCalculatedHoursAndWage() {
           } else {
             otHours = 0.0;
           }
-          calculatedWage = Number((dailyRate + (otHours * hourlyRate)).toFixed(2));
         }
       } else if (totalHours >= h || forceHalfDay) {
         isHalfDay = true;
         regularHours = h;
-        if (!isEligible) {
-          extraHours = 0.0;
-          calculatedWage = Number((dailyRate * 0.5).toFixed(2));
-        } else {
+        if (isEligible) {
           extraHours = Math.max(0.0, Number((totalHours - h).toFixed(2)));
-          calculatedWage = Number(((dailyRate * 0.5) + (extraHours * hourlyRate)).toFixed(2));
         }
       } else {
         regularHours = totalHours;
-        calculatedWage = Number((totalHours * hourlyRate).toFixed(2));
+      }
+
+      if (isEligible) {
+        calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
+      } else if (isFullDay) {
+        calculatedWage = Number((dailyRate + travelPay).toFixed(2));
+      } else if (isHalfDay) {
+        calculatedWage = Number(((dailyRate * 0.5) + travelPay).toFixed(2));
+      } else {
+        calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
       }
     } catch (err) {
       console.error("Error auto-calculating hours/wages:", err);
@@ -5416,6 +5422,8 @@ function renderPayrollTable(data) {
   data.forEach((row, idx) => {
     const tr = document.createElement('tr');
     tr.dataset.empId = row.employeeId;
+    tr.dataset.baseAmount = row.amount;
+    tr.dataset.initialWorkingDays = row.workingDays;
     
     const isOfficeStaff = row.modeOfWork && row.modeOfWork.toLowerCase().trim() === 'office staff';
     const isDaily = !isOfficeStaff;
@@ -5518,8 +5526,16 @@ function recalculatePayrollRow(inputEl) {
 
   if (isDailyWageWorker) {
     actualSalaryCalculated = 0.0;
-    workingDays = stdWorkingDays; 
-    amount = Number((dailyRate * workingDays).toFixed(2));
+    const isWorkingDaysEdit = inputEl.classList.contains('input-lop-days') || inputEl.classList.contains('input-std-working-days');
+    if (!isWorkingDaysEdit && tr.dataset.baseAmount !== undefined) {
+      workingDays = Number(tr.dataset.initialWorkingDays || (stdWorkingDays - lopDays));
+      amount = Number(tr.dataset.baseAmount);
+    } else {
+      workingDays = Number((stdWorkingDays - lopDays).toFixed(2));
+      amount = Number((dailyRate * workingDays).toFixed(2));
+      tr.dataset.baseAmount = amount;
+      tr.dataset.initialWorkingDays = workingDays;
+    }
   } else {
     actualSalaryCalculated = actualSalary;
     basic = Number((actualSalaryCalculated * basicRatio).toFixed(2));
