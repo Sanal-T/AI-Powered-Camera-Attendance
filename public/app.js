@@ -62,7 +62,7 @@ document.head.appendChild(fpJs);
 function initAllFlatpickrs() {
   if (typeof flatpickr === 'undefined') return;
   document.querySelectorAll('input[type="date"]').forEach(input => {
-    if (input.classList.contains('fp-initialized')) return;
+    if (input.hasAttribute('data-native-date') || input.classList.contains('fp-initialized')) return;
     input.classList.add('fp-initialized');
     
     const val = input.value;
@@ -422,6 +422,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   let currentPage = 'dashboard';
   const path = window.location.pathname.replace(/\/$/, ''); // strip trailing slash
   if (path === '/logs' || path.endsWith('/logs.html')) currentPage = 'logs';
+  else if (path === '/whatsapp' || path.endsWith('/whatsapp.html')) currentPage = 'whatsapp';
   else if (path === '/punches' || path.endsWith('/punches.html')) currentPage = 'punches';
   else if (path === '/travel' || path.endsWith('/travel.html')) currentPage = 'travel';
   else if (path === '/profiles' || path.endsWith('/profiles.html')) currentPage = 'profiles';
@@ -452,6 +453,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const titleMap = {
       dashboard: ["Dashboard Overview", "Real-time daily wage attendance tracking"],
       logs: ["Attendance Master Log", "Analyze daily logs, apply manual adjustments, and export wage CSVs"],
+      whatsapp: ["WhatsApp Log", "Review attendance punches and resolve unmatched messages"],
       punches: ["Punches Master Registry", "Track and filter the chronological check-in and check-out punches for all employees"],
       travel: ["Travel Time Log", "Monitor daily employee travel logs, halving payouts, and monthly summary metrics"],
       profiles: ["Employee Profiles", "View comprehensive profiles, shift history, and attendance records for all employees"],
@@ -712,6 +714,7 @@ async function loadDatabaseCore() {
     
     state.employees = empRes;
     state.sites = siteRes;
+    document.dispatchEvent(new Event('directory-loaded'));
     state.settings = setRes;
 
     // Populate employee & site selection boxes in forms
@@ -777,6 +780,7 @@ function populateFilterDropdowns() {
 
 // Fetch stats and active logs
 async function refreshDashboardData() {
+  if (state.activeTab === 'whatsapp') return;
   await Promise.all([
     fetchStats(),
     loadAttendanceLogs(),
@@ -1169,6 +1173,16 @@ async function fetchPendingMessages() {
     r.forEach(msg => {
       const item = document.createElement('div');
       item.className = "pending-item";
+      if (msg.type === 'site_shift') {
+        const link = document.createElement('a');
+        link.href = '/whatsapp#pending';
+        link.className = 'btn btn-secondary';
+        link.textContent = 'Review site shift';
+        item.textContent = [msg.extractedName,msg.extractedSite,msg.reason].join(' · ') + ' ';
+        item.append(link);
+        list.append(item);
+        return;
+      }
       
       const formattedTime = new Date(msg.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -1534,7 +1548,7 @@ function applyFiltersLogs() {
   }
   
   if (siteFilter) {
-    filtered = filtered.filter(row => row.siteName === siteFilter);
+    filtered = filtered.filter(row => row.siteName === siteFilter || row.workAssignments?.some(a=>a.siteName===siteFilter) || row.punches?.some(p=>p.siteName===siteFilter));
   }
   
   if (searchQuery) {
@@ -1569,6 +1583,52 @@ function applyFiltersLogs() {
 }
 
 // Render filtered log table elements
+function showWorkday(cell, row) {
+  const details = document.createElement('details');
+  const label = document.createElement('summary');
+  label.textContent = row.siteName;
+  label.style.cursor = 'pointer';
+  details.append(label);
+  function addLine(text) {
+    const line = document.createElement('div');
+    line.style.marginBlock = '8px';
+    line.textContent = text;
+    details.append(line);
+    return line;
+  }
+  function approve(line, title, action, reportKey) {
+    const button = document.createElement('button');
+    button.className = 'btn btn-secondary btn-sm';
+    button.textContent = title;
+    button.onclick = async () => {
+      if (!confirm(title+' for '+row.employeeName+' on '+row.date+'?')) return;
+      button.disabled = true;
+      try {
+        const res = await fetch('/api/attendance/approve-workday',{method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({id:row.id,employeeId:row.employeeId,date:row.date,action,reportKey,earlyMinutes:row.earlyMinutes})});
+        const result = await res.json();
+        if (!result.success) throw Error(result.error);
+        await loadAttendanceLogs();
+      } catch (err) { alert(err.message); button.disabled = false; }
+    };
+    line.append(' ',button);
+  }
+  const format = t => new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+  for (const job of row.workAssignments) {
+    const line = addLine(job.siteName+' · '+format(job.start)+' – '+format(job.end)+' · '+job.travelHours+' h travel');
+    if (!job.siteId && !job.approvedAt) approve(line,'Approve site '+job.siteName,'site',job.reportKey);
+    else line.append(job.siteId ? ' · Registered' : ' · Approved');
+  }
+  if (row.earlyMinutes) {
+    const line = addLine(row.earlyMinutes+' min early');
+    if (!row.unapprovedEarlyMinutes) line.append(' · Approved');
+    else approve(line,'Approve early work ('+row.earlyMinutes+' min)','early');
+  }
+  if (row.paidIntervals) addLine('Paid periods · '+row.paidIntervals.map(i=>format(i.start)+' – '+format(i.end)).join(', '));
+  cell.replaceChildren(details);
+}
+
 function renderAttendanceLogsTable(r) {
   const tbody = document.getElementById('attendance-table-body');
   if (!tbody) return;
@@ -1662,7 +1722,7 @@ function renderAttendanceLogsTable(r) {
       <td><strong>${row.date}</strong></td>
       <td>
         <span class="worker-primary-name clickable" onclick="viewProfileFromRegistry('${row.employeeId}')" title="View Profile">${row.employeeName}</span>
-        ${row.messageText ? `<span class="cell-sub-desc" title="${row.messageText}">Text: ${row.messageText.substring(0, 30)}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
+        ${row.messageText ? `<span class="cell-sub-desc" title="${escapeHtml(row.messageText)}">Text: ${escapeHtml(row.messageText.substring(0, 30))}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
       </td>
       <td>${statusBadge}</td>
       <td>
@@ -1677,13 +1737,13 @@ function renderAttendanceLogsTable(r) {
                 } catch(e) {}
                 const badgeClass = p.type === 'in' ? 'badge-blue' : 'badge-purple';
                 const srcStr = p.source ? ` (${p.source})` : '';
-                return `<span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px; display: inline-flex; align-items: center;" title="${p.siteName}">${p.type.toUpperCase()} ${tStr}${srcStr}</span>`;
+                return `<span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px; display: inline-flex; align-items: center;" title="${escapeHtml(p.siteName)}">${p.type.toUpperCase()} ${tStr}${srcStr}</span>`;
               }).join('')}
             </div>
           </div>
         ` : '—'}
       </td>
-      <td>${row.siteName}</td>
+      <td>${escapeHtml(row.siteName)}${row.needsReview ? " · Review duplicate records" : ""}</td>
       <td>${inTime}</td>
       <td>${outTime}</td>
       <td><strong>${hoursDecimal} hrs</strong></td>
@@ -1701,6 +1761,7 @@ function renderAttendanceLogsTable(r) {
         </div>
       </td>
     `;
+    if (row.workAssignments?.length && !row.isManualOverride && row.status !== 'leave') showWorkday(tr.cells[4],row);
     tbody.appendChild(tr);
   });
 
@@ -1834,7 +1895,7 @@ function renderPunchesTable(r) {
             const srcStr = p.source ? ` [${p.source}]` : '';
             return `
               <div class="punch-item" style="display: inline-flex; align-items: center; gap: 4px; margin-bottom: 2px;">
-                <span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 3px 6px; border-radius: 4px;" title="${p.siteName}">
+                <span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 3px 6px; border-radius: 4px;" title="${escapeHtml(p.siteName)}">
                   <strong>#${idx + 1} ${p.type.toUpperCase()}:</strong> ${tStr}${srcStr}
                 </span>
                 <span style="font-size: 0.65rem; color: var(--text-tertiary);">(${p.siteName})</span>
@@ -1857,7 +1918,7 @@ function renderPunchesTable(r) {
       <td><strong>${row.date}</strong></td>
       <td>
         <span class="worker-primary-name clickable" onclick="viewProfileFromRegistry('${row.employeeId}')" title="View Profile">${row.employeeName}</span>
-        ${row.messageText ? `<span class="cell-sub-desc" title="${row.messageText}">Text: ${row.messageText.substring(0, 30)}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
+        ${row.messageText ? `<span class="cell-sub-desc" title="${escapeHtml(row.messageText)}">Text: ${escapeHtml(row.messageText.substring(0, 30))}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
       </td>
       <td>${statusBadge}</td>
       <td><strong>${firstIn}</strong></td>
@@ -2942,6 +3003,7 @@ function openEmployeeModal() {
   document.getElementById('emp-designation').value = "";
   document.getElementById('emp-payment').value = "";
   document.getElementById('emp-phone').value = "";
+  if (document.getElementById('emp-include-team')) document.getElementById('emp-include-team').checked = false;
   document.getElementById('emp-passcode').value = "1234";
   document.getElementById('emp-monthly').value = "";
   document.getElementById('emp-daily').value = "";
@@ -3165,6 +3227,7 @@ function editEmployee(id) {
   document.getElementById('emp-payment').value = emp.paymentMode || "";
   document.getElementById('emp-monthly').value = emp.monthlyWage || "";
   document.getElementById('emp-phone').value = emp.phone || "";
+  if (document.getElementById('emp-include-team')) document.getElementById('emp-include-team').checked = emp.includeInTeamReports === true;
   document.getElementById('emp-passcode').value = emp.passcode || "1234";
   document.getElementById('emp-daily').value = emp.dailyRate || "";
   document.getElementById('emp-hourly').value = emp.hourlyRate || "";
@@ -3305,6 +3368,7 @@ async function handleEmployeeSubmit(e) {
     modeOfWork: document.getElementById('emp-mode').value.trim(),
     designation: document.getElementById('emp-designation').value.trim(),
     paymentMode: document.getElementById('emp-payment').value.trim(),
+    includeInTeamReports: document.getElementById('emp-include-team')?.checked,
     phone: document.getElementById('emp-phone').value.replace(/\D/g, ''),
     siteId: (state.employees.find(e => e.id === empId)?.siteId) || "",
     dailyRate: dailyRateVal !== "" ? Number(dailyRateVal) : 120.00,
@@ -9442,6 +9506,3 @@ window.propagateCustomShiftTime = function(inputEl) {
     }
   });
 };
-
-
-

@@ -1,0 +1,136 @@
+#wa {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  --line: 1px solid var(--glass-highlight);
+}
+#wa [hidden], #review [hidden] { display: none; }
+.wa-bar, .wa-switch, .wa-pages, .wa-filters, .wa-switch button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.wa-bar { justify-content: space-between; padding: 12px 20px; }
+.wa-switch { gap: 4px; }
+.wa-switch button {
+  background: transparent;
+  border: 0;
+  color: var(--text-secondary);
+  font-size: .95rem;
+  font-weight: 600;
+  padding: 0 14px;
+  border-radius: var(--border-radius-sm);
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+.wa-switch button:hover { background: var(--glass-highlight); }
+.wa-switch [aria-pressed=true] { color: var(--color-primary); background: var(--color-info-bg); }
+.wa-switch span, .wa-type {
+  border-radius: 20px;
+  padding: 3px 9px;
+  font-size: .78rem;
+  font-weight: 600;
+  background: var(--glass-highlight);
+}
+.wa-switch [aria-pressed=true] span { background: var(--color-primary); color: #15100a; }
+#wa svg { width: 17px; height: 17px; }
+#wa button, #review button, #wa .form-control, #review .form-control { min-height: 44px; min-width: 44px; }
+#wa :focus-visible, #review :focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
+#wa button:disabled { cursor: default; opacity: .5; }
+.wa-filters { padding: 16px 20px 20px; border-block: var(--line); align-items: end; flex-wrap: wrap; }
+.wa-filters label, #assignment label {
+  display: grid;
+  gap: 6px;
+  font-size: .82rem;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.wa-search { flex: 1 1 230px; }
+#wa .form-control, #review .form-control { border-color: var(--glass-highlight); }
+.wa-scroll { overflow: auto; flex: 1; scrollbar-width: thin; }
+#wa table { margin: 0; font-size: .89rem; }
+#wa th, #wa td { padding: 13px 20px; line-height: 1.45; }
+#wa td { color: var(--text-secondary); }
+#wa strong { color: var(--text-primary); font-weight: 600; }
+#wa small { display: block; color: var(--text-tertiary); font-size: .78rem; }
+#wa .wa-message { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 190px; max-width: 480px; }
+#wa .wa-reason { white-space: normal; max-width: 300px; overflow-wrap: anywhere; }
+.wa-type { display: inline-block; padding: 4px 10px; color: var(--color-success); background: var(--color-success-bg); }
+.wa-out { color: var(--color-warning); background: var(--color-warning-bg); }
+#wa .wa-empty { padding: 48px 16px; text-align: center; white-space: normal; }
+#wa footer { border-top: var(--line); color: var(--text-secondary); font-size: .85rem; }
+.wa-pages { justify-content: flex-end; }
+.wa-pages .btn { padding: 8px 12px; }
+#feedback { padding: 10px 20px; color: var(--text-primary); background: var(--color-info-bg); }
+#review { margin: auto; color: var(--text-primary); background: var(--bg-secondary); border: 1px solid var(--glass-highlight); border-radius: var(--border-radius-lg); width: min(500px,94vw); max-height: 92dvh; }
+#review::backdrop { background: rgba(0,0,0,.68); }
+#assignment { padding: 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+#assignment > :not(label), #assignment label:first-of-type, #assignment .wa-link { grid-column: 1/-1; }
+#assignment .wa-link { display: flex; align-items: center; min-height: 44px; cursor: pointer; }
+.wa-link input { accent-color: var(--color-primary); width: 18px; height: 18px; }
+#assignment p { font-size: .88rem; line-height: 1.5; color: var(--text-secondary); }
+#original { padding: 14px; background: var(--bg-tertiary); border-radius: var(--border-radius-sm); max-height: 130px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#assignment #problem { color: var(--color-error); }
+#review .btn-primary { color: #15100a; }
+.light-theme .wa-switch [aria-pressed=true], .light-theme .wa-out { color: #973b00; }
+.light-theme .wa-type:not(.wa-out) { color: #08664b; }
+@media (max-width: 1050px), (max-height: 580px) {
+  .main-content { overflow-y: auto !important; }
+  #wa { flex: none; overflow: visible; }
+  .wa-scroll { overflow: visible; }
+  .wa-filters { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .wa-search { grid-column: 1/-1; }
+  #wa thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #wa table, #wa tbody { display: block; }
+  #wa tr { display: grid; grid-template-columns: 1fr auto; padding: 14px; gap: 6px 12px; border-bottom: var(--line); }
+  #wa td { display: block; padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+  #wa td:first-child { grid-column: 1/-1; font-size: .8rem; }
+  #wa td:first-child small { display: inline; margin-left: 8px; }
+  #wa td:nth-child(3) { justify-self: end; }
+  #wa .wa-message, #wa .wa-reason, #wa td:last-child { grid-column: 1/-1; min-width: 0; max-width: none; }
+  #wa .wa-message { padding-top: 6px; }
+  .header-actions .active-group-badge, .header-actions .current-date-badge { display: none !important; }
+}
+@media (max-width: 760px) {
+  html .app-layout .main-content { width: 100%; max-width: 100%; margin: 0; padding: 12px; }
+  .app-layout .sidebar { position: fixed; inset: 0 auto 0 0; width: min(260px, 80vw); box-shadow: var(--shadow-lg); }
+  html.sidebar-collapsed .app-layout .sidebar { display: none; }
+  .header-welcome p, #refresh span, .wa-switch svg { display: none; }
+  .top-header { margin-bottom: 12px; }
+  .header-left-group, .wa-pages { gap: 8px; }
+  .header-welcome h1 { font-size: 1.2rem; }
+  .wa-bar, .wa-filters { padding: 10px; gap: 8px; }
+  .wa-switch button, #refresh { padding: 0 6px; gap: 4px; font-size: .82rem; }
+  .wa-switch span { padding: 2px 5px; }
+  #wa .form-control { padding: 6px; min-width: 0; }
+  #wa footer { flex-wrap: wrap; }
+  #assignment { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #wa *, #review *, .main-content { transition: none; }
+}
+
+#wa footer { padding-right: 96px; }
+#wa-shade { display: none; }
+@media (max-width: 760px) {
+  html:not(.sidebar-collapsed) #wa-shade {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 9;
+    border: none;
+    background: rgba(0,0,0,.5);
+  }
+  .wa-filters label input[type=date] { width: 100%; min-width: 0; }
+  #wa footer { padding-right: 76px; }
+  #wa .wa-pages { gap: 4px; }
+}
+@media (max-width: 440px) {
+  #wa footer { flex-direction: column; align-items: start; }
+}
+@media (max-width: 340px) {
+  #wa .wa-bar { flex-wrap: wrap; }
+}

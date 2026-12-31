@@ -1,3 +1,5 @@
+const phones = require('./public/phone-match');
+const hybrid = require('./hybrid');
 const fs = require('fs');
 const path = require('path');
 const XLSX = require('xlsx');
@@ -418,8 +420,11 @@ class Database {
     // Recalculate attendance records for the current month to apply any changed shift times/rates
     const currentMonthLabel = getLocalDateString().substring(0, 7); // "YYYY-MM"
     db.attendance = (db.attendance || []).map(record => {
-      if (record.employeeId === saved.id && record.date && record.date.startsWith(currentMonthLabel)) {
+      if (record.employeeId === saved.id && record.date && record.date.startsWith(currentMonthLabel) && !record.isManualOverride) {
         try {
+          if (record.workAssignments?.length && record.status !== 'leave') {
+            hybrid.applyWorkday(record,this.getEmployeeShiftForDate(saved,record.date));
+          }
           const updatedRecord = this.calculateShift(saved, record.checkIn, record.checkOut, record);
           record.duration = updatedRecord.durationMinutes;
           record.regularHours = updatedRecord.regularHours;
@@ -593,12 +598,12 @@ class Database {
     
     if (!db.pending_messages) db.pending_messages = [];
     
-    // De-duplicate by timestamp + text
-    const exists = db.pending_messages.some(m => m.messageText === msg.messageText && m.sender === msg.sender);
-    if (!exists) {
-      db.pending_messages.push(msg);
-      this.writeAtomic(db);
-    }
+    // Each unmatched worker in a team report needs an independent review.
+    const duplicate = db.pending_messages.find(m => phones.same(m.sender, msg.sender) &&
+      (msg.reportKey ? m.reportKey === msg.reportKey : !m.reportKey && m.messageText === msg.messageText));
+    if (duplicate) return duplicate;
+    db.pending_messages.push(msg);
+    this.writeAtomic(db);
     return msg;
   }
 
@@ -662,7 +667,7 @@ class Database {
       db.pending_messages = db.pending_messages.filter(pendingMsg => {
         const isMatch = matchedMessages.some(m => 
           m.id === pendingMsg.id || 
-          (m.sender === pendingMsg.sender && m.body === pendingMsg.messageText)
+          (phones.same(m.sender, pendingMsg.sender) && m.body === pendingMsg.messageText)
         );
         return !isMatch;
       });
@@ -829,6 +834,10 @@ class Database {
             diffMs += Number(record.hospitalHours) * 3600000;
           }
           
+          if (record?.workAssignments?.length && record.paidIntervals?.length && !record.isManualOverride) {
+            // A gate exit during assigned field work isn't a lunch break.
+            diffMs = record.paidIntervals.reduce((sum, p) => sum + Date.parse(p.end) - Date.parse(p.start), 0);
+          }
           durationMinutes = Math.max(0, Math.floor(diffMs / 60000));
           totalHours = Number((durationMinutes / 60).toFixed(2));
         }
@@ -887,6 +896,11 @@ class Database {
       regularHours = totalHours;
     }
 
+    if (isEligible && record?.workAssignments?.length && record.earlyApprovedFrom) {
+      const approvedEarly = Math.max(0,(record.earlyMinutes || 0)-(record.unapprovedEarlyMinutes || 0));
+      // Approved early minutes must not be rounded into a second overtime payment.
+      otHours = Number(Math.max(otHours, Math.min(totalHours,approvedEarly/60)).toFixed(2));
+    }
     if (isEligible) {
       // Hourly pay * total hours (including overtime) + travel time at travelPaidRatio (default 0.5)
       calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
@@ -977,7 +991,7 @@ class Database {
   getAttendanceForDate(dateStr, db = null) {
     const activeDb = db || this.read();
     const employees = (activeDb.employees || []).filter(e => e && e.status === 'active');
-    const logs = (activeDb.attendance || []).filter(log => log && log.date === dateStr);
+    const logs = hybrid.payrollDays((activeDb.attendance || []).filter(log => log && log.date === dateStr));
     
     // Map out employees already logged
     const loggedMap = new Map();
@@ -1367,6 +1381,26 @@ class Database {
 
   // Save/Update attendance log
   // Handles manual adjustments and triggers shift calculations
+  approveWorkday({id, date, employeeId, action, reportKey, earlyMinutes}) {
+    const current = this.read().attendance.find(r => r.id === id && r.date === date && r.employeeId === employeeId);
+    if (!current?.workAssignments?.length || current.isManualOverride || current.status === 'leave')
+      throw Error('This day cannot be approved. Refresh the log.');
+    const row = structuredClone(current);
+    const emp = this.getEmployees().find(e => e.id === employeeId);
+    const shift = this.getEmployeeShiftForDate(emp,date);
+    if (action === 'site') {
+      const job = row.workAssignments.find(j => j.reportKey === reportKey);
+      if (!job || job.siteId || job.approvedAt) throw Error('Site already reviewed or unavailable.');
+      job.approvedAt = new Date().toISOString();
+    } else if (action === 'early') {
+      hybrid.applyWorkday(row,shift);
+      if (!row.unapprovedEarlyMinutes || row.earlyMinutes !== earlyMinutes) throw Error('Early time changed. Refresh before approval.');
+      row.earlyApprovedFrom = row.firstWorkStart;
+      row.earlyApprovedAt = new Date().toISOString();
+    } else throw Error('Choose a site or early time to approve.');
+    return this.saveAttendance(row);
+  }
+
   saveAttendance(record) {
     const db = this.read();
     const employee = db.employees.find(e => e.id === record.employeeId);
@@ -1380,6 +1414,12 @@ class Database {
     record.employeeName = employee.name;
     record.date = record.date || getLocalDateString();
 
+    const existingIndex = db.attendance.findIndex(a => a.employeeId === record.employeeId && a.date === record.date);
+    const priorDay = db.attendance[existingIndex];
+    if (priorDay?.isManualOverride && !record.isManualOverride && !/^manual$/i.test(record.source || '')) return priorDay;
+    if (priorDay?.workAssignments?.length && record.source === 'MANUAL' && !record.isManualOverride) {
+      throw Error('Use manual override to change an assigned workday.');
+    }
     // Manual override forces punches to exactly matching new times
     if (record.isManualOverride) {
       record.punches = [];
@@ -1390,11 +1430,16 @@ class Database {
         record.punches.push({ time: record.checkOut, type: 'out', siteName: record.siteName || '—', messageText: 'Manually Entered Check-Out' });
       }
     }
-    this.ensurePunches(record);
+    if (priorDay?.workAssignments?.length && !record.isManualOverride && record.status !== 'leave') {
+      record.workAssignments ??= priorDay.workAssignments;
+      record.earlyApprovedFrom ??= priorDay.earlyApprovedFrom;
+      record.priorTravelHours ??= priorDay.priorTravelHours;
+      record.punches ??= [];
+    }
+    if (!record.workAssignments?.length || record.isManualOverride) this.ensurePunches(record);
 
     // Smart Multi-Shift Merging:
     // If a record for the same employee and date already exists under a different ID, merge them.
-    const existingIndex = db.attendance.findIndex(a => a.employeeId === record.employeeId && a.date === record.date);
     if (existingIndex >= 0) {
       const existing = db.attendance[existingIndex];
       if (existing.id !== record.id) {
@@ -1436,8 +1481,8 @@ class Database {
         } else {
           // Standard Multi-Shift Merging:
           // Build punches for both existing and incoming
-          this.ensurePunches(existing);
-          this.ensurePunches(record);
+          if (!existing.workAssignments?.length) this.ensurePunches(existing);
+          if (!record.punches.length) this.ensurePunches(record);
 
           // Filter out prior Auto-Checkout punches only when an incoming real check-out replaces them
           const cleanIncomingPunches = record.punches.filter(p => !p.messageText || !p.messageText.includes('System Auto-Checkout'));
@@ -1460,11 +1505,11 @@ class Database {
           const PUNCH_DEDUPE_WINDOW_MS = 3 * 60 * 1000;
           for (const p of combinedPunches) {
             const tMs = new Date(p.time).getTime();
-            const pType = String(p.type || 'in');
+            const pType = (p.type || 'in') + (record.workAssignments?.length ? ':' + p.source : '');
             const prevMs = lastMsByType[pType];
             if (Number.isFinite(tMs) && prevMs !== undefined && Math.abs(tMs - prevMs) < PUNCH_DEDUPE_WINDOW_MS) {
               // Keep higher-priority source or newer metadata inside window
-              const lastIdx = uniquePunches.findLastIndex ? uniquePunches.findLastIndex(x => String(x.type || 'in') === pType) : -1;
+              const lastIdx = uniquePunches.findLastIndex ? uniquePunches.findLastIndex(x => (x.type || 'in') === (p.type || 'in') && (!record.workAssignments?.length || x.source === p.source)) : -1;
               if (lastIdx >= 0) {
                 const prev = uniquePunches[lastIdx];
                 const prevPri = SOURCE_PRIORITY[prev.source] || 0;
@@ -1557,6 +1602,9 @@ class Database {
       }
     }
 
+    if (record.workAssignments?.length && !record.isManualOverride && record.status !== 'leave') {
+      hybrid.applyWorkday(record, this.getEmployeeShiftForDate(employee,record.date));
+    }
     // Strict Late Check-in Check against registry shift start time
     const { shiftStart } = this.getEmployeeShiftForDate(employee, record.date);
     if (record.checkIn && shiftStart && shiftStart.includes(':')) {
@@ -1682,7 +1730,7 @@ class Database {
     }
 
     // Insert or update
-    const index = db.attendance.findIndex(a => a.id === record.id || (a.employeeId === record.employeeId && a.date === record.date));
+    const index = existingIndex;
     if (index >= 0) {
       if (db.attendance[index].isManualOverride && !record.isManualOverride && record.source !== 'MANUAL' && record.source !== 'Manual') {
         console.log(`[Database] Skipping update for employee ${record.employeeName} on ${record.date} because a manual override is active.`);
@@ -2100,6 +2148,18 @@ class Database {
 
   // Handles both single items and supervisor list items
   recordFromWhatsApp(parsedData, rawText, messageTimestamp = null) {
+    if (parsedData.siteReport) {
+      const ownBatch = !this.isBatching;
+      if (ownBatch) this.startTransaction();
+      try {
+        const result = hybrid.postReport(this,parsedData,rawText,messageTimestamp || new Date().toISOString());
+        if (ownBatch) this.commitTransaction();
+        return result;
+      } catch (err) {
+        if (ownBatch && this.isBatching) this.rollbackTransaction();
+        throw err;
+      }
+    }
     if (parsedData.isList) {
       // Option 2: Supervisor Consolidated Line List
       const logs = [];
@@ -2115,8 +2175,7 @@ class Database {
       const senderPhone = parsedData.items.find(i => i.rawSender)?.rawSender;
       if (senderPhone) {
         const db = this.read();
-        const cleanSender = senderPhone.replace(/\D/g, '');
-        const supervisor = db.employees.find(e => e.phone && e.phone.replace(/\D/g, '') === cleanSender && e.status === 'active');
+        const supervisor = hybrid.supervisorFor(parsedData, db.employees);
         if (supervisor) {
           // Check if supervisor is already in the parsed list with a valid shift (e.g. checkIn and checkOut both set)
           const supervisorItems = parsedData.items.filter(item => item.matchedEmployeeId === supervisor.id);
@@ -2627,7 +2686,7 @@ class Database {
       let defaultOtHours = 0.0;
       if (isEmpOtEligible) {
         empLogs.forEach(log => {
-          if (log.status === 'completed' && log.otHours > 0) {
+          if ((log.status === 'completed' || log.workAssignments?.length && log.checkOut) && log.otHours > 0) {
             defaultOtHours += Number(log.otHours);
           }
         });
@@ -2824,7 +2883,7 @@ class Database {
       if (includeOfficeWelders && String(e.designation || '').toLowerCase().includes('welder')) return true;
       return false;
     });
-    const attendanceLogs = db.attendance || [];
+    const attendanceLogs = hybrid.payrollDays(db.attendance || []);
     
     return welders.map(welder => {
       const dailyDetails = [];
@@ -3213,7 +3272,7 @@ class Database {
     }
 
     // 3. Match Employee
-    let emp = db.employees.find(e => e.phone && e.phone.replace(/\D/g, '') === senderPhone.replace(/\D/g, ''));
+    let emp = phones.unique(senderPhone, db.employees);
     
     // If not found by phone, try to match by parsed caption name
     if (caption) {
@@ -3396,7 +3455,7 @@ class Database {
     if (!db.selfies) return null;
     
     // Find closest employee
-    let emp = db.employees.find(e => e.phone && e.phone.replace(/\D/g, '') === senderPhone.replace(/\D/g, ''));
+    let emp = phones.unique(senderPhone, db.employees);
     const employeeId = emp ? emp.id : `unknown_${senderPhone}`;
     
     // Search selfies within last 5 minutes or next 5 minutes

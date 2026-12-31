@@ -1,3 +1,4 @@
+const phones = require('./public/phone-match');
 const { EventEmitter } = require('events');
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const QRCode = require('qrcode');
@@ -504,7 +505,7 @@ class WhatsAppManager extends EventEmitter {
     
     let senderPhone = rawSenderJid.split('@')[0].replace(/\D/g, '');
     
-    if (this.lidToPhoneMap[senderPhone]) {
+    if (rawSenderJid.endsWith('@lid') && this.lidToPhoneMap[senderPhone] && this.lidToPhoneMap[senderPhone] !== senderPhone) {
       return this.lidToPhoneMap[senderPhone].split('@')[0].replace(/\D/g, '');
     }
 
@@ -517,6 +518,7 @@ class WhatsAppManager extends EventEmitter {
           const mappings = await this.client.getContactLidAndPhone([rawSenderJid]);
           if (mappings && mappings.length > 0 && mappings[0].pn) {
             const cleanPn = mappings[0].pn.split('@')[0].replace(/\D/g, '');
+            if (cleanPn === senderPhone || !phones.key(cleanPn)) return rawSenderJid;
             console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${cleanPn} via getContactLidAndPhone`);
             this.lidToPhoneMap[senderPhone] = cleanPn;
             this.saveLidMappingCache();
@@ -532,6 +534,7 @@ class WhatsAppManager extends EventEmitter {
           const contact = await message.getContact();
           if (contact && contact.number) {
             const cleanPn = contact.number.split('@')[0].replace(/\D/g, '');
+            if (cleanPn === senderPhone || !phones.key(cleanPn)) return rawSenderJid;
             console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${cleanPn} via contact.number`);
             this.lidToPhoneMap[senderPhone] = cleanPn;
             this.saveLidMappingCache();
@@ -550,6 +553,7 @@ class WhatsAppManager extends EventEmitter {
           const match = members.find(m => m.id === senderPhone && m.resolvedPhone);
           if (match) {
             const cleanPn = match.resolvedPhone.replace(/\D/g, '');
+            if (cleanPn === senderPhone || !phones.key(cleanPn)) return rawSenderJid;
             console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${cleanPn} via group_members.json fallback`);
             this.lidToPhoneMap[senderPhone] = cleanPn;
             this.saveLidMappingCache();
@@ -560,19 +564,8 @@ class WhatsAppManager extends EventEmitter {
         console.warn("[LID Resolver] group_members.json fallback failed:", fileErr.message);
       }
 
-      // Strategy 3: Try to match against employee phones in the database directly
-      try {
-        const db = database.read();
-        const matchedEmp = (db.employees || []).find(e => e.phone && e.phone.replace(/\D/g, '') === senderPhone);
-        if (matchedEmp) {
-          console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${senderPhone} via employee DB phone match (${matchedEmp.name})`);
-          this.lidToPhoneMap[senderPhone] = senderPhone;
-          this.saveLidMappingCache();
-          return senderPhone;
-        }
-      } catch (dbErr) {
-        console.warn("[LID Resolver] DB employee match fallback failed:", dbErr.message);
-      }
+      // Unresolved WhatsApp IDs are not phone numbers.
+      return rawSenderJid;
     }
     
     return senderPhone;
@@ -726,7 +719,7 @@ class WhatsAppManager extends EventEmitter {
               if (quotedMsg && quotedMsg.body) {
                 const quotedRawSenderJid = quotedMsg.author || quotedMsg.from;
                 const quotedSenderPhone = await this.resolveSenderPhone(quotedRawSenderJid, quotedMsg, true);
-                if (quotedSenderPhone === senderPhone) {
+                if (phones.same(quotedSenderPhone, senderPhone)) {
                   console.log(`[Message Processor] Found quoted message from same sender +${senderPhone}. Quoted body: "${quotedMsg.body}", Current body: "${message.body}"`);
                   
                   const timeRegex = /\b\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)?\b/i;
@@ -1286,14 +1279,7 @@ class WhatsAppManager extends EventEmitter {
     }
 
     const employees = database.getEmployees();
-    // Clean registered employee phone numbers for matching
-    const registeredPhones = new Set(
-      employees
-        .map(e => e.phone ? e.phone.replace(/\D/g, '') : null)
-        .filter(Boolean)
-    );
 
-    console.log(`[Refresh Engine] Scanned employee registry. Found ${registeredPhones.size} active phone numbers.`);
 
     let totalCleared = 0;
 
@@ -1354,7 +1340,7 @@ class WhatsAppManager extends EventEmitter {
 
             const senderPhone = await this.resolveSenderPhone(rawSenderJid, msg, true);
 
-            if (registeredPhones.has(senderPhone)) {
+            if (phones.unique(senderPhone, employees, rawSenderJid)) {
               msgIdsToClear.push(msg.id._serialized);
               matchedMessages.push({
                 id: msg.id._serialized,

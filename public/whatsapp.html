@@ -1,157 +1,204 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="sidebar-collapsed">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WhatsApp Attendance Log — Antigravity</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="lucide.min.js"></script>
+  <meta name="theme-color" content="#ff6b00">
+  <meta name="color-scheme" content="dark light">
+  <title>WhatsApp Log · INTEREXT</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <!-- Google Fonts - Outfit -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <!-- Lucide Icons (Local/Offline) -->
+  <script src="/lucide.min.js"></script>
+
+  <!-- Socket.io -->
+  <script src="/socket.io/socket.io.js"></script>
+  <!-- Custom Stylesheet -->
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/whatsapp.css?v=2">
+  <!-- Sidebar Collapse State Restorer (Prevents Layout Flash on Load) -->
+  <script>
+    if (localStorage.getItem('theme') === 'light') document.documentElement.classList.add('light-theme');
+    if (innerWidth > 760 && localStorage.getItem('sidebar-collapsed') === 'false') {
+      document.documentElement.classList.remove('sidebar-collapsed');
+    }
+  </script>
 </head>
 <body>
-  <div class="app-container">
+
+  <!-- Main Container -->
+  <div class="app-layout">
+
+    <!-- Sidebar Navigation -->
+    <button id="wa-shade" aria-label="Close navigation" onclick="toggleSidebar()"></button>
     <aside class="sidebar">
-      <div class="sidebar-header">
-        <div class="brand">
-          <div class="brand-icon"><img src="logo.jpg" alt="Logo" style="width:100%;height:100%;object-fit:cover;border-radius:10px;"></div>
-          <div class="brand-text">
-            <h2>Interext</h2>
-            <span>Attendance Tracker</span>
-          </div>
+      <div class="sidebar-brand" onclick="switchTab('dashboard')" style="cursor: pointer;">
+        <div class="brand-logo">
+          <img src="/logo.jpg" class="brand-logo-img" alt="Logo">
+        </div>
+        <div class="brand-text">
+          <h2>INTEREXT</h2>
+          <span>Attendance Panel</span>
         </div>
       </div>
+
       <nav class="sidebar-nav">
-        <button class="nav-item" onclick="location.href='/'">
+        <button class="nav-item" onclick="switchTab('dashboard')">
           <i data-lucide="layout-dashboard"></i>
           <span>Dashboard</span>
         </button>
-        <button class="nav-item" onclick="location.href='/logs'">
-          <i data-lucide="clipboard-list"></i>
+        <button class="nav-item" onclick="switchTab('logs')">
+          <i data-lucide="calendar-range"></i>
           <span>Attendance Log</span>
         </button>
-        <button class="nav-item" onclick="location.href='/punches'">
+        <button class="nav-item" onclick="switchTab('punches')">
           <i data-lucide="fingerprint"></i>
           <span>Punches Log</span>
         </button>
-        <button class="nav-item active" onclick="location.href='/whatsapp'">
+        <button class="nav-item active" aria-current="page" onclick="switchTab('whatsapp')">
           <i data-lucide="message-circle"></i>
           <span>WhatsApp Log</span>
         </button>
-        <button class="nav-item" onclick="location.href='/travel'">
+        <button class="nav-item" onclick="switchTab('travel')">
           <i data-lucide="navigation"></i>
           <span>Travel Time Log</span>
         </button>
-        <button class="nav-item" onclick="location.href='/profiles'">
+        <button class="nav-item" onclick="switchTab('profiles')">
           <i data-lucide="user-circle"></i>
           <span>Employee Profiles</span>
         </button>
-        <button class="nav-item" onclick="location.href='/employees'">
+        <button class="nav-item" onclick="switchTab('employees')">
           <i data-lucide="users"></i>
           <span>Workers Registry</span>
         </button>
-        <button class="nav-item" onclick="location.href='/payroll'">
+        <button class="nav-item" onclick="switchTab('payroll')">
           <i data-lucide="wallet"></i>
           <span>Monthly Payroll</span>
         </button>
-        <button class="nav-item" onclick="location.href='/welders'">
+        <button class="nav-item" onclick="switchTab('welders')">
           <i data-lucide="file-spreadsheet"></i>
           <span>Welders Weekly</span>
         </button>
-        <button class="nav-item" onclick="location.href='/camera'">
+        <button class="nav-item" onclick="switchTab('camera')">
           <i data-lucide="video"></i>
           <span>Camera Attendance</span>
         </button>
-        <button class="nav-item" onclick="location.href='/unknown'">
+        <button class="nav-item" onclick="switchTab('unknown')">
           <i data-lucide="shield-alert"></i>
           <span>Unknown Visitors</span>
         </button>
-        <button class="nav-item" onclick="location.href='/sites'">
+        <button class="nav-item" onclick="switchTab('sites')">
           <i data-lucide="map-pin"></i>
           <span>Work Sites</span>
         </button>
-        <button class="nav-item" onclick="location.href='/holidays'">
+        <button class="nav-item" onclick="switchTab('holidays')">
           <i data-lucide="calendar"></i>
           <span>Holiday Calendar</span>
         </button>
-        <button class="nav-item" onclick="location.href='/settings'">
+        <button class="nav-item" onclick="switchTab('settings')">
           <i data-lucide="sliders"></i>
           <span>Settings</span>
         </button>
       </nav>
+
+      <div class="sidebar-footer">
+        <div class="connection-pill status-disconnected" id="sidebar-status-pill">
+          <div class="status-indicator-ping"></div>
+          <span id="sidebar-status-text">Disconnected</span>
+        </div>
+      </div>
     </aside>
 
+    <!-- Main Workspace Content -->
     <main class="main-content">
+
+      <!-- Top Header -->
       <header class="top-header">
         <div class="header-left-group">
+          <button class="btn-sidebar-toggle" aria-label="Toggle navigation" onclick="toggleSidebar()"><i data-lucide="menu"></i></button>
           <div class="header-welcome">
-            <h1>WhatsApp Attendance Log</h1>
-            <p>All attendance punches received via WhatsApp plus 1-click sender phone/LID linking for time-only messages.</p>
+            <h1 id="page-title">WhatsApp Log</h1>
+            <p id="page-subtitle">Review attendance punches and resolve unmatched messages</p>
           </div>
+        </div>
+        <div class="header-actions">
+          <div class="active-group-badge" id="active-group-badge" style="display: none;">
+            <i data-lucide="message-square"></i>
+            <span>Monitoring: <strong id="header-group-name">—</strong></span>
+          </div>
+          <div class="current-date-badge">
+            <i data-lucide="clock"></i>
+            <span id="header-datetime">Loading...</span>
+          </div>
+          <button class="btn-theme-toggle" id="theme-toggle-btn" onclick="toggleTheme()" aria-label="Toggle light or dark theme">
+            <i data-lucide="sun" id="theme-icon-sun" style="display: none;"></i>
+            <i data-lucide="moon" id="theme-icon-moon"></i>
+          </button>
         </div>
       </header>
-
-      <div class="glass-card log-panel" style="margin-bottom: 20px;">
-        <div class="card-header flex-header">
-          <div class="header-left">
-            <h3><i data-lucide="message-circle"></i> WhatsApp Punches</h3>
-            <p id="wa-punches-count">Loading...</p>
+      <section class="glass-card log-panel" id="wa" aria-label="WhatsApp attendance">
+        <div class="wa-bar">
+          <div class="wa-switch">
+            <button id="recorded" aria-pressed="true"><i data-lucide="fingerprint"></i> Punches <span>…</span></button>
+            <button id="pending" aria-pressed="false"><i data-lucide="inbox"></i> Pending <span>…</span></button>
           </div>
-          <div class="header-right flex-filters" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-            <input type="date" id="wa-start-date" class="form-control" style="width:auto;" onchange="loadWhatsappPunches()">
-            <input type="date" id="wa-end-date" class="form-control" style="width:auto;" onchange="loadWhatsappPunches()">
-            <input type="text" id="wa-search" class="form-control" style="width:220px;" placeholder="Search worker, site, text..." oninput="loadWhatsappPunches()">
-            <button class="btn btn-secondary btn-icon" onclick="loadWhatsappPunches(); loadWhatsappPending();"><i data-lucide="refresh-cw"></i> Refresh</button>
-          </div>
+          <button class="btn btn-secondary" id="refresh" aria-label="Refresh WhatsApp log"><i data-lucide="refresh-cw"></i><span>Refresh</span></button>
         </div>
-        <div class="overflow-x">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Date</th>
-                <th>Time</th>
-                <th>Employee</th>
-                <th>Type</th>
-                <th>Site</th>
-                <th>Raw WhatsApp Message</th>
-              </tr>
-            </thead>
-            <tbody id="wa-punches-body">
-              <tr><td colspan="6" style="text-align:center;">Loading WhatsApp punches...</td></tr>
-            </tbody>
+        <div class="wa-filters">
+          <label class="wa-search">Search
+            <input class="form-control" type="search" id="query" placeholder="Employee, ID, site or message" autocomplete="off">
+          </label>
+          <label>From<input type="date" data-native-date class="form-control" id="from"></label>
+          <label>To<input type="date" data-native-date class="form-control" id="to"></label>
+          <label id="direction">Punch type<select class="form-control" id="kind">
+            <option value="">All punches</option><option value="in">Check-in</option><option value="out">Check-out</option>
+          </select></label>
+          <button class="btn btn-secondary" id="reset">Clear filters</button>
+        </div>
+        <p id="feedback" role="status" hidden></p>
+        <div class="wa-scroll" tabindex="0" aria-label="Log results">
+          <table class="data-table" aria-label="WhatsApp log">
+            <thead></thead>
+            <tbody><tr><td>Loading attendance…</td></tr></tbody>
           </table>
         </div>
-      </div>
-
-      <div class="glass-card log-panel">
-        <div class="card-header flex-header">
-          <div class="header-left">
-            <h3><i data-lucide="alert-circle"></i> Unresolved WhatsApp Messages (1-Click Phone Linker)</h3>
-            <p>Assign an employee once with "Save phone/LID" checked so future time-only messages auto-match.</p>
+        <footer class="wa-bar">
+          <span id="range" aria-live="polite"></span>
+          <div class="wa-pages">
+            <button class="btn btn-secondary" aria-label="Previous page" id="prev"><i data-lucide="chevron-left"></i></button>
+            <span id="page"></span>
+            <button class="btn btn-secondary" aria-label="Next page" id="next"><i data-lucide="chevron-right"></i></button>
           </div>
-          <span id="wa-pending-count" class="badge">0 pending</span>
-        </div>
-        <div class="overflow-x">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Timestamp</th>
-                <th>Sender Phone / Hint</th>
-                <th>Message</th>
-                <th>Reason</th>
-                <th>Assign &amp; Link</th>
-              </tr>
-            </thead>
-            <tbody id="wa-pending-body">
-              <tr><td colspan="5" style="text-align:center;">Loading pending messages...</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
+        </footer>
+      </section>
     </main>
   </div>
-
-  <script>
-    lucide.createIcons();
-  </script>
-  <script src="whatsapp_tab.js"></script>
+  <dialog id="review" aria-labelledby="review-title">
+    <form id="assignment">
+      <h2 id="review-title">Resolve message</h2>
+      <p id="original"></p>
+      <label>Employee<select class="form-control" name="employeeId" required></select></label>
+      <label>Work site<select class="form-control" name="siteId" required></select></label>
+      <label>Attendance date<input class="form-control" type="date" data-native-date name="date" required></label>
+      <label>Punch type<select class="form-control" name="action" required>
+        <option value="">Select punch</option><option value="in">Check-in</option><option value="out">Check-out</option>
+      </select></label>
+      <label>Time<input class="form-control" name="time" type="time" required></label>
+      <label class="wa-link"><input type="checkbox" name="linkSenderPhone"> Save this sender to the employee’s profile</label>
+      <p id="note">This saves one punch. Only link a sender who reports their own attendance.</p>
+      <p id="problem" role="alert" hidden></p>
+      <div class="wa-pages">
+        <button type="button" class="btn btn-secondary" id="cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save punch</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="/app.js"></script>
+  <script src="/phone-match.js"></script>
+  <script src="/whatsapp_tab.js?v=4"></script>
 </body>
 </html>

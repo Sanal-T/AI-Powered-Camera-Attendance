@@ -1,3 +1,4 @@
+const phones = require('./public/phone-match');
 require('dotenv').config();
 const { execSync, execFile } = require('child_process');
 const fs = require('fs');
@@ -151,7 +152,7 @@ function addToRecentMessages(type, data) {
   if (type === 'parsed') {
     // Attempt to locate and upgrade the corresponding raw message in the cache
     const existing = recentMessages.find(m => 
-      m.sender === data.sender && 
+      phones.same(m.sender, data.sender) &&
       m.timestamp === data.timestamp &&
       m.messageText === data.messageText
     );
@@ -171,7 +172,7 @@ function addToRecentMessages(type, data) {
   
   // Prevent duplicate raw insertions
   const isDuplicateRaw = type === 'raw' && recentMessages.some(m =>
-    m.sender === data.sender &&
+    phones.same(m.sender, data.sender) &&
     m.timestamp === data.timestamp &&
     m.messageText === data.messageText
   );
@@ -1718,6 +1719,11 @@ app.get('/api/cctv/runtime-state', (req, res) => {
   const states = {};
   (db.attendance || []).forEach(a => {
     if (!a || a.date !== today || !a.employeeId) return;
+    if (a.workAssignments?.length && !a.isManualOverride) {
+      const gate = a.punches?.filter(p => p.source === 'CCTV').at(-1);
+      if (gate) states[a.employeeId] = gate.type;
+      return;
+    }
     if (a.status === 'checked-in' || a.status === 'late' || a.status === 'Late Check-in') states[a.employeeId] = 'in';
     else if (a.status === 'out-for-lunch') states[a.employeeId] = 'lunch';
     else if (a.status === 'completed' || a.status === 'Early Check-out') states[a.employeeId] = 'out';
@@ -1725,6 +1731,8 @@ app.get('/api/cctv/runtime-state', (req, res) => {
   res.json({
     date: today,
     employees: (db.employees || []).filter(e => e && e.status !== 'inactive').map(e => ({ id: e.id, name: e.name, userId: e.userId })),
+    hybridAttendance: true,
+    phoneMatchDigits: 10,
     attendanceStates: states
   });
 });
@@ -1777,10 +1785,23 @@ app.get('/api/attendance', (req, res) => {
   res.json(filterBySource(database.getAttendanceForDate(targetDate)));
 });
 
+app.post('/api/attendance/approve-workday', (req,res) => {
+  if (database.isBatching) return res.status(409).json({error:'Attendance update in progress. Retry shortly.'});
+  try {
+    const record = database.approveWorkday(req.body);
+    io.emit('attendance_updated',record);
+    res.json({success:true});
+  } catch (err) {
+    res.status(409).json({error:err.message});
+  }
+});
+
 // Save or manual edit attendance log
 app.post('/api/attendance/save', (req, res) => {
   try {
-    const record = database.saveAttendance(req.body);
+    const input = {...req.body};
+    for (const key of ['workAssignments','paidIntervals','priorTravelHours','earlyApprovedFrom','earlyApprovedAt']) delete input[key];
+    const record = database.saveAttendance(input);
     io.emit('attendance_updated', record);
     res.json(record);
   } catch (err) {
@@ -3676,8 +3697,9 @@ app.post('/api/face/cctv-event', async (req, res) => {
     const newPunchType = resolvedEventType === 'entry' ? 'in' : 'out';
 
     // Do not mark check-in again if the employee is already checked in; allow check-in if already checked out
-    const lastExistingPunch = punches.length > 0 ? punches[punches.length - 1] : null;
-    const existingCheckOutMs = existingAttendance && existingAttendance.checkOut ? new Date(existingAttendance.checkOut).getTime() : 0;
+    const gatePunches = existingAttendance?.workAssignments?.length ? punches.filter(p=>p.source === 'CCTV') : punches;
+    const lastExistingPunch = gatePunches.at(-1);
+    const existingCheckOutMs = !existingAttendance?.workAssignments?.length && existingAttendance && existingAttendance.checkOut ? new Date(existingAttendance.checkOut).getTime() : 0;
     const lastPunchIsClosedByCheckOut = Boolean(
       lastExistingPunch && existingCheckOutMs > 0 && existingCheckOutMs >= new Date(lastExistingPunch.time).getTime()
     );
@@ -3698,7 +3720,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
       existingAttendance.status !== 'leave' &&
       (
         (lastExistingPunch && (lastExistingPunch.type === 'out' || lastPunchIsClosedByCheckOut)) ||
-        (!lastExistingPunch && existingAttendance.checkOut)
+        (!existingAttendance.workAssignments?.length && !lastExistingPunch && existingAttendance.checkOut)
       )
     );
     if (newPunchType === 'in' && isCurrentlyCheckedIn) {
@@ -3746,11 +3768,12 @@ app.post('/api/face/cctv-event', async (req, res) => {
 
     for (const p of punches) {
       const t = new Date(p.time).getTime();
-      const prevT = lastPunchTimeByType[p.type];
+      const punchKey = p.type + ':' + p.source;
+      const prevT = lastPunchTimeByType[punchKey];
       if (prevT !== undefined && (t - prevT) < DEDUPE_WINDOW_MS) {
         continue;
       }
-      lastPunchTimeByType[p.type] = t;
+      lastPunchTimeByType[punchKey] = t;
       uniquePunches.push(p);
     }
     
@@ -3894,6 +3917,26 @@ app.get('/api/pending', (req, res) => {
 app.post('/api/pending/resolve', (req, res) => {
   try {
     const { messageId, employeeId, employeeName, siteId, siteName, action, time, date } = req.body;
+    const pending = database.getPendingMessages().find(m=>m.id === messageId);
+    if (!pending) return res.status(409).json({error:'Message has already been handled.'});
+    if (pending.type === 'site_shift') {
+      if (action !== 'site_shift') return res.status(409).json({error:'Review the complete site shift in WhatsApp Log.'});
+      if (database.isBatching) return res.status(409).json({error:'Attendance update in progress. Retry shortly.'});
+      database.startTransaction();
+      try {
+        const record = require('./hybrid').postAssignment(database,
+          {...pending.assignment, matchedEmployeeId:employeeId, isSuccess:true, reason:''},
+          pending.messageText,pending.timestamp,true);
+        database.deletePendingMessage(messageId);
+        database.commitTransaction();
+        io.emit('attendance_updated',record);
+        io.emit('pending_updated');
+        return res.json({success:true,record});
+      } catch (err) {
+        if (database.isBatching) database.rollbackTransaction();
+        return res.status(409).json({error:err.message});
+      }
+    }
 
     let createdEmployeeId = null;
     let createdSiteId = null;
@@ -4018,31 +4061,25 @@ app.post('/api/pending/resolve', (req, res) => {
       }
     }
 
-    const saved = database.saveAttendance(record);
-    // Optional 1-click sender phone/LID binding so future time-only messages auto-match
     let linkedSenderPhone = null;
-    if (req.body.linkSenderPhone && pendingMsg && pendingMsg.sender && pendingMsg.sender !== 'Unknown') {
-      const senderDigits = String(pendingMsg.sender).replace(/\D/g, '');
-      const senderLast10 = senderDigits.length >= 10 ? senderDigits.slice(-10) : senderDigits;
-      if (senderLast10) {
-        const empDigits = String(emp.phone || '').replace(/\D/g, '');
-        const updatedEmp = { ...emp };
-        if (!empDigits) {
-          updatedEmp.phone = senderDigits;
-        } else if (empDigits.slice(-10) !== senderLast10) {
-          const sec = Array.isArray(emp.secondaryPhones) ? [...emp.secondaryPhones] : [];
-          if (!sec.some(p => String(p).replace(/\D/g, '').slice(-10) === senderLast10)) {
-            sec.push(senderDigits);
-          }
-          updatedEmp.secondaryPhones = sec;
-        }
-        if (pendingMsg.senderJid && String(pendingMsg.senderJid).endsWith('@lid')) {
-          updatedEmp.whatsappLid = String(pendingMsg.senderJid).split('@')[0].replace(/\D/g, '');
-        }
-        database.saveEmployee(updatedEmp);
-        linkedSenderPhone = senderDigits;
+    let updatedEmp;
+    if (req.body.linkSenderPhone) {
+      const number = phones.key(pendingMsg?.sender, pendingMsg?.senderJid);
+      if (!number) return res.status(400).json({error:'A valid sender phone is required.'});
+      const owners = phones.matches(pendingMsg.sender, db.employees, pendingMsg.senderJid);
+      if (owners.some(owner => owner.id !== emp.id)) {
+        return res.status(409).json({error:'Sender already linked to another employee.'});
       }
+      updatedEmp = {...emp};
+      if (!emp.phone) updatedEmp.phone = number;
+      else if (!phones.matches(number, [emp]).length) {
+        updatedEmp.secondaryPhones = [...(emp.secondaryPhones || []), number];
+      }
+      if (pendingMsg.senderJid?.endsWith('@lid')) updatedEmp.whatsappLid = pendingMsg.senderJid.split('@')[0];
+      linkedSenderPhone = number;
     }
+    const saved = database.saveAttendance(record);
+    if (updatedEmp) database.saveEmployee(updatedEmp);
     database.deletePendingMessage(messageId);
 
     // Track resolve action for undo
