@@ -1,7 +1,9 @@
 require('dotenv').config();
-const { execSync } = require('child_process');
+const { execSync, execFile } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 // Synchonous process cleanup for production-grade reliability
 try {
@@ -5671,6 +5673,240 @@ app.get('/api/export/excel', (req, res) => {
   } catch (err) {
     res.status(500).send(`Export failed: ${err.message}`);
   }
+});
+
+// A4 Landscape Employee Directory PDF Exporter
+app.get('/api/export/employees/pdf', (req, res) => {
+  const { status, mode, search } = req.query;
+  let employees = (database.getEmployees() || []).filter(e => e && e.name);
+
+  if (status) {
+    employees = employees.filter(emp => (emp.status || '').toLowerCase() === String(status).toLowerCase());
+  }
+  if (mode) {
+    employees = employees.filter(emp => (emp.modeOfWork || '').toLowerCase() === String(mode).toLowerCase());
+  }
+  if (search) {
+    const q = String(search).toLowerCase().trim();
+    employees = employees.filter(emp =>
+      (emp.name && emp.name.toLowerCase().includes(q)) ||
+      (emp.userId && emp.userId.toLowerCase().includes(q)) ||
+      (emp.designation && emp.designation.toLowerCase().includes(q)) ||
+      (emp.modeOfWork && emp.modeOfWork.toLowerCase().includes(q)) ||
+      (emp.phone && emp.phone.includes(q)) ||
+      (emp.siteId && emp.siteId.toLowerCase().includes(q)) ||
+      (emp.paymentMode && emp.paymentMode.toLowerCase().includes(q))
+    );
+  }
+
+  employees.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+
+  const browserCandidates = [
+    process.env.PUPPETEER_EXECUTABLE_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium'
+  ].filter(Boolean);
+  const browserPath = browserCandidates.find(p => fs.existsSync(p));
+  if (!browserPath) {
+    return res.status(500).json({ error: 'Chrome or Edge executable not found for PDF generation.' });
+  }
+
+  const fmtCurr = (v) => {
+    const n = Number(v);
+    if (!n || isNaN(n) || n <= 0) return '—';
+    return '₹' + n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
+  const shortCategory = (m) => {
+    const s = String(m || '').toLowerCase().trim();
+    if (s.includes('welder')) return 'Welder';
+    if (s.includes('office')) return 'Office';
+    if (s.includes('daily')) return 'Daily';
+    if (s.includes('workshop')) return 'Workshop';
+    return m || '—';
+  };
+  const esc = (s) => String(s ?? '—')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const modeCounts = {};
+  let totalMonthly = 0;
+
+  const rowsHtml = employees.length > 0 ? employees.map((e, idx) => {
+    const cat = shortCategory(e.modeOfWork);
+    modeCounts[cat] = (modeCounts[cat] || 0) + 1;
+    const mw = Number(e.monthlyWage) || 0;
+    if (mw > 0) totalMonthly += mw;
+
+    const phone = e.phone ? `+${String(e.phone).replace(/^\+/, '')}` : '—';
+    const shift = (e.shiftStart && e.shiftEnd) ? `${e.shiftStart}–${e.shiftEnd}` : (e.shiftGroup || '—');
+
+    return `
+      <tr>
+        <td class="num">${idx + 1}</td>
+        <td class="mono">${esc(e.userId || '—')}</td>
+        <td class="name">${esc(e.name)}</td>
+        <td class="mono">${esc(phone)}</td>
+        <td>${esc(e.designation || '—')}</td>
+        <td>${esc(cat)}</td>
+        <td>${esc(e.paymentMode || '—')}</td>
+        <td class="mono">${esc(shift)}</td>
+        <td class="curr">${fmtCurr(e.monthlyWage)}</td>
+        <td class="curr">${fmtCurr(e.dailyRate)}</td>
+        <td class="curr">${fmtCurr(e.hourlyRate)}</td>
+      </tr>`;
+  }).join('\n') : `<tr><td colspan="11" style="text-align:center; padding:18px; color:#64748b;">No employees match the selected filters.</td></tr>`;
+
+  const summaryHtml = Object.entries(modeCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([m, c]) => `<span class="chip">${esc(m)}: <strong>${c}</strong></span>`)
+    .join('');
+
+  const generatedAt = new Date().toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  }) + ' IST';
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Complete Employee Registry</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm 10mm 12mm 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Arial, sans-serif; color: #0f172a; margin: 0; font-size: 9.5px; line-height: 1.35; }
+  .header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 6px; margin-bottom: 8px; }
+  .header h1 { margin: 0; font-size: 16px; letter-spacing: -0.2px; }
+  .header .sub { color: #475569; font-size: 9.5px; margin-top: 2px; }
+  .meta-right { text-align: right; font-size: 9px; color: #334155; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 8px; font-size: 8.5px; color: #1e293b; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  thead { display: table-header-group; }
+  tr { page-break-inside: avoid; break-inside: avoid; }
+  th { background: #1e293b; color: #ffffff; text-align: left; padding: 6px 6px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap; }
+  td { padding: 4.5px 6px; border-bottom: 1px solid #e2e8f0; vertical-align: middle; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  tbody tr:nth-child(even) { background: #f8fafc; }
+  th.num, td.num { text-align: center; width: 32px; color: #64748b; }
+  th.num { color: #ffffff; }
+  .col-id { width: 58px; }
+  .col-name { width: 155px; }
+  .col-phone { width: 108px; }
+  .col-desig { width: 185px; }
+  .col-cat { width: 72px; }
+  .col-comp { width: 105px; }
+  .col-shift { width: 88px; }
+  .col-wage { width: 92px; }
+  .col-daily { width: 82px; }
+  .col-hourly { width: 82px; }
+  .mono { font-family: Consolas, monospace; font-size: 8.7px; }
+  .name { font-weight: 600; color: #0f172a; }
+  th.curr, td.curr { text-align: right; font-variant-numeric: tabular-nums; font-weight: 500; }
+  th.curr { font-weight: 600; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>Complete Employee Directory &amp; Pay Structure</h1>
+      <div class="sub">Attendance &amp; Payroll Management System — Total Employees: <strong>${employees.length}</strong></div>
+    </div>
+    <div class="meta-right">
+      Generated: <strong>${esc(generatedAt)}</strong><br>
+      Monthly Fixed Wage Sum (Listed): <strong>${fmtCurr(totalMonthly)}</strong>
+    </div>
+  </div>
+  ${summaryHtml ? `<div class="chips">${summaryHtml}</div>` : ''}
+  <table>
+    <colgroup>
+      <col style="width: 32px;">
+      <col class="col-id">
+      <col class="col-name">
+      <col class="col-phone">
+      <col class="col-desig">
+      <col class="col-cat">
+      <col class="col-comp">
+      <col class="col-shift">
+      <col class="col-wage">
+      <col class="col-daily">
+      <col class="col-hourly">
+    </colgroup>
+    <thead>
+      <tr>
+        <th class="num">#</th>
+        <th>Emp ID</th>
+        <th>Employee Name</th>
+        <th>Phone Number</th>
+        <th>Designation</th>
+        <th>Category</th>
+        <th>Company</th>
+        <th>Shift</th>
+        <th class="curr">Monthly Wage</th>
+        <th class="curr">Daily Rate</th>
+        <th class="curr">Hourly Rate</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+  </table>
+</body>
+</html>`;
+
+  const stamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+  const tmpHtml = path.join(os.tmpdir(), `employees_report_${stamp}.html`);
+  const tmpPdf = path.join(os.tmpdir(), `employees_report_${stamp}.pdf`);
+  const fileDateStr = getLocalDateString();
+
+  try {
+    fs.writeFileSync(tmpHtml, html, 'utf8');
+  } catch (writeErr) {
+    return res.status(500).json({ error: `Failed to prepare PDF HTML: ${writeErr.message}` });
+  }
+
+  const cleanup = () => {
+    try { if (fs.existsSync(tmpHtml)) fs.unlinkSync(tmpHtml); } catch (e) {}
+    try { if (fs.existsSync(tmpPdf)) fs.unlinkSync(tmpPdf); } catch (e) {}
+  };
+
+  execFile(
+    browserPath,
+    [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--no-pdf-header-footer',
+      `--print-to-pdf=${tmpPdf}`,
+      pathToFileURL(tmpHtml).href
+    ],
+    { timeout: 25000 },
+    (err) => {
+      if (err || !fs.existsSync(tmpPdf)) {
+        cleanup();
+        console.error('[Export Employees PDF] Generation failed:', err ? err.message : 'PDF file missing');
+        return res.status(500).json({ error: `PDF export failed: ${err ? err.message : 'Output file not generated'}` });
+      }
+      try {
+        const pdfBuffer = fs.readFileSync(tmpPdf);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="Employees_List_${fileDateStr}.pdf"`);
+        res.send(pdfBuffer);
+      } catch (readErr) {
+        res.status(500).json({ error: `Failed to read generated PDF: ${readErr.message}` });
+      } finally {
+        cleanup();
+      }
+    }
+  );
 });
 
 // Premium Monthly Salary Sheet Excel (.xlsx) Exporter

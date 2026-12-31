@@ -2701,6 +2701,60 @@ function renderEmployeesTable() {
   applyFiltersEmployees();
 }
 
+async function exportEmployeesPDF() {
+  const btn = document.getElementById('btn-export-employees-pdf');
+  const origHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = 'Generating PDF...';
+  }
+
+  try {
+    const search = document.getElementById('emp-search-input')?.value.trim() || '';
+    const status = document.getElementById('emp-filter-status')?.value || '';
+    const mode = document.getElementById('emp-filter-mode')?.value || '';
+
+    const params = new URLSearchParams();
+    if (status) params.append('status', status);
+    if (mode) params.append('mode', mode);
+    if (search) params.append('search', search);
+
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const resp = await fetch(`/api/export/employees/pdf${qs}`);
+    if (!resp.ok) {
+      let errMsg = `Export failed (${resp.status})`;
+      try {
+        const errData = await resp.json();
+        if (errData && errData.error) errMsg = errData.error;
+      } catch (e) {}
+      throw new Error(errMsg);
+    }
+
+    const blob = await resp.blob();
+    const disposition = resp.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match ? match[1] : `Employees_List_${new Date().toISOString().split('T')[0]}.pdf`;
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    console.error('Employee PDF export failed:', err);
+    alert(`Failed to export PDF: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+
 // Workers Directory Filter Engine
 function applyFiltersEmployees() {
   const searchQuery = document.getElementById('emp-search-input')?.value.toLowerCase().trim() || '';
