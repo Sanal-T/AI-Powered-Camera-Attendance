@@ -1875,9 +1875,53 @@ app.get('/api/travel', (req, res) => {
   }
 });
 
+// Local runtime state endpoint for Python CCTV processor (replaces concurrent data.json reads)
+app.get('/api/cctv/runtime-state', (req, res) => {
+  const remote = req.socket?.remoteAddress || '';
+  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!isLoopback) {
+    return res.status(403).json({ error: 'Loopback only' });
+  }
+  const db = database.read();
+  const today = getLocalDateString();
+  const states = {};
+  (db.attendance || []).forEach(a => {
+    if (!a || a.date !== today || !a.employeeId) return;
+    if (a.status === 'checked-in' || a.status === 'late' || a.status === 'Late Check-in') states[a.employeeId] = 'in';
+    else if (a.status === 'out-for-lunch') states[a.employeeId] = 'lunch';
+    else if (a.status === 'completed' || a.status === 'Early Check-out') states[a.employeeId] = 'out';
+  });
+  res.json({
+    date: today,
+    employees: (db.employees || []).filter(e => e && e.status !== 'inactive').map(e => ({ id: e.id, name: e.name, userId: e.userId })),
+    attendanceStates: states
+  });
+});
+
+// Indexed source-filtered punches endpoint (powers dedicated WhatsApp Log tab)
+app.get('/api/punches/by-source', (req, res) => {
+  try {
+    const { source, startDate, endDate, search, limit } = req.query;
+    const rows = database.getPunchesBySource(source || '', { startDate, endDate, search, limit });
+    res.json({ items: rows, total: rows.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Attendance Management
 app.get('/api/attendance', (req, res) => {
-  const { date, startDate, endDate, onlyTravel } = req.query;
+  const { date, startDate, endDate, onlyTravel, source } = req.query;
+  
+  const filterBySource = (rows) => {
+    if (!source) return rows;
+    const target = String(source).toLowerCase();
+    return rows.filter(r => {
+      if (!r) return false;
+      if (String(r.source || '').toLowerCase() === target) return true;
+      return Array.isArray(r.punches) && r.punches.some(p => p && String(p.source || '').toLowerCase() === target);
+    });
+  };
   
   if (startDate && endDate) {
     if (onlyTravel === 'true') {
@@ -1890,16 +1934,16 @@ app.get('/api/attendance', (req, res) => {
           const d = new Date(log.date);
           return d >= start && d <= end;
         });
-        return res.json(filtered);
+        return res.json(filterBySource(filtered));
       } catch (err) {
         return res.status(500).json({ error: err.message });
       }
     }
-    return res.json(database.getAttendanceForRange(startDate, endDate));
+    return res.json(filterBySource(database.getAttendanceForRange(startDate, endDate)));
   }
   
   const targetDate = date || getLocalDateString();
-  res.json(database.getAttendanceForDate(targetDate));
+  res.json(filterBySource(database.getAttendanceForDate(targetDate)));
 });
 
 // Save or manual edit attendance log
@@ -2555,6 +2599,29 @@ app.get('/api/face/health', async (req, res) => {
 
 // (CCTV stream and snapshot proxy routes are defined cleanly below with close-abort handling)
 
+// Non-blocking outbound webhook for gate LED/buzzer feedback (ESP32 / Shelly / relay)
+function triggerGateFeedbackWebhook(cameraId, status, payload = {}) {
+  try {
+    const cam = (database.getCctvCameras() || []).find(c => c && (c.id === cameraId || (payload.cameraName && c.name === payload.cameraName)));
+    if (!cam) return;
+    const url = status === 'recognized' ? cam.onRecognizedUrl : cam.onUnknownUrl;
+    if (!url || !/^https?:\/\//i.test(String(url))) return;
+    fetch(String(url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status,
+        cameraId: cam.id,
+        cameraName: cam.name,
+        eventType: payload.eventType || cam.eventType || 'entry',
+        employeeName: payload.employeeName || '',
+        timestamp: new Date().toISOString()
+      }),
+      signal: AbortSignal.timeout(1500)
+    }).catch(err => console.warn(`[Gate Webhook] ${cam.name} (${status}) failed:`, err.message));
+  } catch (e) {}
+}
+
 // Resolve face ID (folder name) to employee database record
 function resolveEmployeeFromFaceId(faceId, employees) {
   if (!faceId || !employees) return null;
@@ -2569,8 +2636,12 @@ function resolveEmployeeFromFaceId(faceId, employees) {
     "akash_rana": "emp_2058",       // Akash Rana
     "alex_gigi": "emp_2087",        // Alex Gigi
     "anandhu_sunil": "emp_2029",   // Anandhu Sunil
+    "anish_kumar_mk": "emp_1796116985275", // Anish Kumar Mk
     "james_t_m": "emp_2038",        // James Tm
     "prasanth_em": "emp_2025",      // Prasanth E.M
+    "ramees": "emp_1795696925228",  // Ramees A
+    "ramees_a": "emp_1795696925228", // Ramees A
+    "remees": "emp_1795696925228",  // Ramees A (legacy embedding typo)
     "ratheesh_ks": "emp_2048",      // Ratheesh K S
     "pratheesh_ks": "emp_1002",     // Pratheesh K S
     "pratheesh_k_s": "emp_1002",    // Pratheesh K S
@@ -3480,7 +3551,13 @@ app.post('/api/cctv', async (req, res) => {
             source: savedCamera.source,
             site_name: siteName,
             event_type: savedCamera.eventType,
-            threshold: savedCamera.threshold || 0.36
+            threshold: savedCamera.threshold || 0.42,
+            invert_direction: Boolean(savedCamera.invertDirection),
+            y_line_percent: savedCamera.yLinePercent ?? null,
+            ignore_roi: savedCamera.ignoreRoi || null,
+            punch_zone: savedCamera.punchZone || null,
+            dwell_seconds: savedCamera.dwellSeconds ?? 1.0,
+            require_face_facing: savedCamera.requireFaceFacing !== false
           })
         });
       } catch (err) {
@@ -3659,6 +3736,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
 
       const saved = database.saveUnknownDetection(unknownEvent);
       io.emit('unknown_detection_updated', saved);
+      triggerGateFeedbackWebhook(camera_id, 'unknown', { cameraName: camera_name, eventType: event_type });
       return res.json({ success: true, status: 'unknown_logged', detection: saved });
     }
 
@@ -3666,8 +3744,23 @@ app.post('/api/face/cctv-event', async (req, res) => {
     let employee = resolveEmployeeFromFaceId(employee_id, db.employees || []);
     
     if (!employee) {
-      console.warn(`[CCTV Event] Match "${employee_id}" not found in database.`);
-      return res.status(404).json({ error: 'Employee not found.' });
+      console.warn(`[CCTV Event] Match "${employee_id}" not mapped to active employee — recording as unknown.`);
+      const unmappedEvent = {
+        id: eventId,
+        eventType: event_type === 'entry' || event_type === 'exit' ? event_type : undefined,
+        cameraId: camera_id || '',
+        cameraName: camera_name || 'CCTV Camera',
+        siteName: site_name || 'Office',
+        timestamp: new Date(req.body.timestamp || Date.now()).toISOString(),
+        confidence: confidence || 0.0,
+        imageBase64: image_base64,
+        rawFaceUrl: '',
+        videoUrl: video_url || '',
+        unmappedFaceId: employee_id
+      };
+      const saved = database.saveUnknownDetection(unmappedEvent);
+      io.emit('unknown_detection_updated', saved);
+      return res.json({ success: true, status: 'unmapped_logged_as_unknown', detection: saved });
     }
     
     const now = req.body.timestamp ? new Date(req.body.timestamp) : new Date();
@@ -3799,11 +3892,15 @@ app.post('/api/face/cctv-event', async (req, res) => {
     if (newPunchType === 'out' && existingAttendance?.autoCheckedOut) {
       punches = punches.filter(p => !isAutoCheckout(p));
     }
-    // Add the new punch
+    // Add the new punch (preserve camera metadata + per-punch confidence)
     punches.push({
       time: timestamp,
       type: newPunchType,
       siteName: site_name || camera_name || 'CCTV Camera',
+      cameraId: camera_id || '',
+      cameraName: camera_name || '',
+      confidence: typeof confidence === 'number' ? Number(confidence.toFixed(4)) : null,
+      deliveryId: deliveryId || '',
       messageText: `CCTV Face recognized (${confidence ? (confidence * 100).toFixed(1) : '100'}%)`,
       source: 'CCTV',
       videoUrl: video_url || ''
@@ -3903,12 +4000,14 @@ app.post('/api/face/cctv-event', async (req, res) => {
       }
     }
     
-    // 1. Record camera event log
+    // 1. Record camera event log (include camera_id & camera_name for auditing)
     const cameraEvent = {
       id: eventId || req.body.id || `cctv_log_${randomUUID()}`,
       employeeId: employee.id,
       employeeName: employee.name,
       eventType: resolvedEventType,
+      cameraId: camera_id || '',
+      cameraName: camera_name || '',
       siteName: site_name || 'CCTV Camera',
       timestamp: timestamp,
       date: eventDate,
@@ -3931,6 +4030,11 @@ app.post('/api/face/cctv-event', async (req, res) => {
     const savedAttendance = database.saveAttendance(attendanceEntry);
     io.emit('attendance_updated', savedAttendance);
     io.emit('camera_event_recorded', savedEvent);
+    triggerGateFeedbackWebhook(camera_id, 'recognized', {
+      cameraName: camera_name,
+      eventType: resolvedEventType,
+      employeeName: employee.name
+    });
     
     res.json({ success: true, cameraEvent: savedEvent, attendance: savedAttendance });
   } catch (err) {
@@ -4080,6 +4184,30 @@ app.post('/api/pending/resolve', (req, res) => {
     }
 
     const saved = database.saveAttendance(record);
+    // Optional 1-click sender phone/LID binding so future time-only messages auto-match
+    let linkedSenderPhone = null;
+    if (req.body.linkSenderPhone && pendingMsg && pendingMsg.sender && pendingMsg.sender !== 'Unknown') {
+      const senderDigits = String(pendingMsg.sender).replace(/\D/g, '');
+      const senderLast10 = senderDigits.length >= 10 ? senderDigits.slice(-10) : senderDigits;
+      if (senderLast10) {
+        const empDigits = String(emp.phone || '').replace(/\D/g, '');
+        const updatedEmp = { ...emp };
+        if (!empDigits) {
+          updatedEmp.phone = senderDigits;
+        } else if (empDigits.slice(-10) !== senderLast10) {
+          const sec = Array.isArray(emp.secondaryPhones) ? [...emp.secondaryPhones] : [];
+          if (!sec.some(p => String(p).replace(/\D/g, '').slice(-10) === senderLast10)) {
+            sec.push(senderDigits);
+          }
+          updatedEmp.secondaryPhones = sec;
+        }
+        if (pendingMsg.senderJid && String(pendingMsg.senderJid).endsWith('@lid')) {
+          updatedEmp.whatsappLid = String(pendingMsg.senderJid).split('@')[0].replace(/\D/g, '');
+        }
+        database.saveEmployee(updatedEmp);
+        linkedSenderPhone = senderDigits;
+      }
+    }
     database.deletePendingMessage(messageId);
 
     // Track resolve action for undo
@@ -4373,88 +4501,17 @@ app.get('/api/messages/recent', (req, res) => {
   res.json(recentMessages);
 });
 
-// --- Selfie Verification Board APIs ---
+// --- Selfie Verification Retired (archived_selfies kept read-only in SQLite) ---
 app.get('/api/selfies', (req, res) => {
-  if (!database.read().selfies) {
-    return res.json([]);
-  }
-  res.json(database.getSelfies().sort((a, b) => b.timestamp.localeCompare(a.timestamp)));
+  res.json({ disabled: true, archivedCount: (database.read().selfies || []).length, items: [] });
 });
 
 app.post('/api/selfies/verify', (req, res) => {
-  try {
-    const { id, adminNotes } = req.body;
-    const db = database.read();
-    if (!db.selfies) db.selfies = [];
-    
-    const selfie = db.selfies.find(s => s.id === id);
-    if (!selfie) {
-      return res.status(404).json({ error: "Selfie record not found" });
-    }
-    
-    selfie.status = 'verified';
-    if (adminNotes !== undefined) selfie.adminNotes = adminNotes;
-    database.writeAtomic(db);
-    
-    // Also trigger attendance check-in update if matched worker exists!
-    const emp = db.employees.find(e => e.id === selfie.employeeId);
-    if (emp) {
-      const parserObj = require('./parser');
-      const mockResult = {
-        isSuccess: true,
-        isList: false,
-        extractedName: emp.name,
-        extractedSite: selfie.siteName || emp.siteId || "Main Site",
-        extractedAction: "in",
-        matchedEmployee: emp,
-        checkInTime: selfie.timestamp,
-        source: 'Selfie'
-      };
-      
-      const loggedRecord = database.recordFromWhatsApp(mockResult, `Selfie manually verified by Admin: ${adminNotes || ''}`);
-      io.emit('attendance_updated', loggedRecord);
-    }
-    
-    io.emit('selfie_updated', selfie);
-    res.json(selfie);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return res.status(410).json({ error: 'Selfie Verification has been retired. Use Gate CCTV or WhatsApp attendance.' });
 });
 
 app.post('/api/selfies/reject', (req, res) => {
-  try {
-    const { id, adminNotes } = req.body;
-    const db = database.read();
-    if (!db.selfies) db.selfies = [];
-    
-    const selfie = db.selfies.find(s => s.id === id);
-    if (!selfie) {
-      return res.status(404).json({ error: "Selfie record not found" });
-    }
-    
-    selfie.status = 'rejected';
-    if (adminNotes !== undefined) selfie.adminNotes = adminNotes;
-    database.writeAtomic(db);
-    
-    // If rejected, update associated attendance notes if exists
-    const emp = db.employees.find(e => e.id === selfie.employeeId);
-    if (emp) {
-      const targetDate = selfie.timestamp.split('T')[0];
-      const recIndex = db.attendance.findIndex(a => a.employeeId === emp.id && a.date === targetDate);
-      if (recIndex >= 0) {
-        db.attendance[recIndex].notes = `[REJECTED SELFIE] ${adminNotes || 'Location invalid'}`;
-        database.writeAtomic(db);
-        database.syncToExcelAsync();
-        io.emit('attendance_updated', db.attendance[recIndex]);
-      }
-    }
-    
-    io.emit('selfie_updated', selfie);
-    res.json(selfie);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return res.status(410).json({ error: 'Selfie Verification has been retired. Use Gate CCTV or WhatsApp attendance.' });
 });
 
 // --- Employee Mobile Self-Service APIs ---
@@ -4636,9 +4693,15 @@ app.post('/api/employees/:id/loans/:loanId/repayments', (req, res) => {
 app.get('/dashboard', (req, res) => {
   res.redirect('/');
 });
+app.get('/selfies', (req, res) => {
+  res.redirect('/camera');
+});
+app.get('/checkin', (req, res) => {
+  res.redirect('/camera');
+});
 const mpaPages = [
-  'logs', 'punches', 'travel', 'profiles', 'employees',
-  'payroll', 'welders', 'selfies', 'camera', 'unknown',
+  'logs', 'punches', 'whatsapp', 'travel', 'profiles', 'employees',
+  'payroll', 'welders', 'camera', 'unknown',
   'sites', 'holidays', 'settings'
 ];
 mpaPages.forEach(page => {
@@ -4648,12 +4711,12 @@ mpaPages.forEach(page => {
 });
 
 
-// --- On-Site Mobile Web Check-In Portal Routes ---
-app.get('/checkin', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'checkin.html'));
+// Legacy web selfie check-in retired
+app.post('/api/checkin/web', (req, res) => {
+  return res.status(410).json({ error: 'Selfie Verification has been retired. Use Gate CCTV or WhatsApp attendance.' });
 });
 
-app.post('/api/checkin/web', async (req, res) => {
+app.post('/api/checkin/web_disabled_legacy', async (req, res) => {
   try {
     const { employeeId, base64Data, latitude, longitude, mimetype } = req.body;
     
@@ -4901,38 +4964,14 @@ app.get('/api/payroll', (req, res) => {
 
 // Welders Weekly Report Routes
 app.get('/api/welders-weekly', (req, res) => {
-  const { friday } = req.query;
+  const { friday, includeOffice } = req.query;
   if (!friday) {
-    const db = database.read();
-    const uniqueDates = Array.from(new Set(db.attendance.map(a => a.date)));
-    const reportDates = [];
-    uniqueDates.forEach(dStr => {
-      try {
-        const d = new Date(dStr);
-        const dayOfWeek = d.getUTCDay();
-        if (dayOfWeek === 6) { // Saturday
-          const dateNum = d.getUTCDate();
-          const satIndex = Math.ceil(dateNum / 7);
-          if (satIndex === 1 || satIndex === 3 || satIndex === 5) {
-            reportDates.push(dStr);
-          }
-        } else if (dayOfWeek === 5) { // Friday
-          const nextSat = new Date(d.getTime());
-          nextSat.setUTCDate(nextSat.getUTCDate() + 1);
-          const dateNum = nextSat.getUTCDate();
-          const satIndex = Math.ceil(dateNum / 7);
-          if (satIndex !== 1 && satIndex !== 3 && satIndex !== 5) {
-            reportDates.push(dStr);
-          }
-        }
-      } catch (e) {}
-    });
-    const uniqueReportDates = Array.from(new Set(reportDates)).sort((a, b) => b.localeCompare(a));
+    const uniqueReportDates = database.getWeldersWeekEndDates();
     return res.json({ fridays: uniqueReportDates });
   }
   
   try {
-    const reportData = database.getWeldersWeeklyReportData(friday);
+    const reportData = database.getWeldersWeeklyReportData(friday, null, { includeOffice: includeOffice === '1' || includeOffice === 'true' });
     res.json({ success: true, friday, data: reportData });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -7241,10 +7280,13 @@ server.listen(PORT, () => {
                 source: cam.source,
                 site_name: siteName,
                 event_type: cam.eventType,
-                threshold: cam.threshold || 0.36,
+                threshold: cam.threshold || 0.42,
                 invert_direction: cam.invertDirection,
                 y_line_percent: cam.yLinePercent,
-                ignore_roi: cam.ignoreRoi
+                ignore_roi: cam.ignoreRoi,
+                punch_zone: cam.punchZone || null,
+                dwell_seconds: cam.dwellSeconds ?? 1.0,
+                require_face_facing: cam.requireFaceFacing !== false
               }),
               signal: AbortSignal.timeout(5000)
             });
@@ -7264,8 +7306,8 @@ server.listen(PORT, () => {
   }, 15 * 1000); // every 15 seconds
   // ───────────────────────────────────────────────────────────────────────────
 
-  // ── 40-Day Media Retention Auto-Cleanup ──────────────────────────────────────
-  function cleanupOldMedia(maxAgeDays = 40) {
+  // ── Media Retention Auto-Cleanup (21 days) & Log Rotation ────────────────────
+  function cleanupOldMedia(maxAgeDays = 21) {
     try {
       const cutoffMs = Date.now() - (maxAgeDays * 24 * 60 * 60 * 1000);
       const targetDirs = [

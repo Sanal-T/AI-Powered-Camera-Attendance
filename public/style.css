@@ -4369,3 +4369,94 @@ span.flatpickr-weekday {
   50% { opacity: 0.4; }
 }
 
+
+/* ── Monthly Payroll View Presets & Sticky Identity Columns ── */
+.payroll-mode-btn {
+  padding: 5px 10px;
+  font-size: 0.78rem;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.payroll-mode-btn.active {
+  background: var(--color-primary, #f97316);
+  color: #fff;
+  font-weight: 600;
+}
+#payroll-table.payroll-view-compact,
+#payroll-table.payroll-view-office {
+  min-width: 100% !important;
+  width: 100%;
+}
+#payroll-table.payroll-view-full {
+  min-width: 3100px;
+}
+/* Compact: show User ID, Employee Name, Days Worked, Daily Wages, OT Hrs/Amt, Travel Hrs/Amt, Gross, Advance, Net Payable, Actions */
+#payroll-table.payroll-view-compact th:nth-child(1),
+#payroll-table.payroll-view-compact td:nth-child(1),
+#payroll-table.payroll-view-compact th:nth-child(4),
+#payroll-table.payroll-view-compact td:nth-child(4),
+#payroll-table.payroll-view-compact th:nth-child(5),
+#payroll-table.payroll-view-compact td:nth-child(5),
+#payroll-table.payroll-view-compact th:nth-child(6),
+#payroll-table.payroll-view-compact td:nth-child(6),
+#payroll-table.payroll-view-compact th:nth-child(7),
+#payroll-table.payroll-view-compact td:nth-child(7),
+#payroll-table.payroll-view-compact th:nth-child(8),
+#payroll-table.payroll-view-compact td:nth-child(8),
+#payroll-table.payroll-view-compact th:nth-child(11),
+#payroll-table.payroll-view-compact td:nth-child(11),
+#payroll-table.payroll-view-compact th:nth-child(12),
+#payroll-table.payroll-view-compact td:nth-child(12),
+#payroll-table.payroll-view-compact th:nth-child(17),
+#payroll-table.payroll-view-compact td:nth-child(17),
+#payroll-table.payroll-view-compact th:nth-child(18),
+#payroll-table.payroll-view-compact td:nth-child(18),
+#payroll-table.payroll-view-compact th:nth-child(19),
+#payroll-table.payroll-view-compact td:nth-child(19),
+#payroll-table.payroll-view-compact th:nth-child(20),
+#payroll-table.payroll-view-compact td:nth-child(20),
+#payroll-table.payroll-view-compact th:nth-child(21),
+#payroll-table.payroll-view-compact td:nth-child(21),
+#payroll-table.payroll-view-compact th:nth-child(22),
+#payroll-table.payroll-view-compact td:nth-child(22),
+#payroll-table.payroll-view-compact th:nth-child(26),
+#payroll-table.payroll-view-compact td:nth-child(26) {
+  display: none;
+}
+/* Office Split: hide zero-usage Extra/Missing/Holidays and Company */
+#payroll-table.payroll-view-office th:nth-child(17),
+#payroll-table.payroll-view-office td:nth-child(17),
+#payroll-table.payroll-view-office th:nth-child(18),
+#payroll-table.payroll-view-office td:nth-child(18),
+#payroll-table.payroll-view-office th:nth-child(19),
+#payroll-table.payroll-view-office td:nth-child(19),
+#payroll-table.payroll-view-office th:nth-child(20),
+#payroll-table.payroll-view-office td:nth-child(20),
+#payroll-table.payroll-view-office th:nth-child(21),
+#payroll-table.payroll-view-office td:nth-child(21),
+#payroll-table.payroll-view-office th:nth-child(22),
+#payroll-table.payroll-view-office td:nth-child(22),
+#payroll-table.payroll-view-office th:nth-child(26),
+#payroll-table.payroll-view-office td:nth-child(26) {
+  display: none;
+}
+/* Do not hide tfoot total cells accidentally */
+#payroll-table.payroll-view-compact tfoot td,
+#payroll-table.payroll-view-office tfoot td {
+  display: table-cell;
+}
+/* Sticky Employee Name column for wide sheets */
+#payroll-table thead th:nth-child(3),
+#payroll-table tbody td:nth-child(3) {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+  background: var(--bg-card, #111827);
+  box-shadow: 2px 0 6px rgba(0, 0, 0, 0.18);
+}
+#payroll-table thead th:nth-child(3) {
+  z-index: 6;
+}

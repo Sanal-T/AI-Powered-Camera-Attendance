@@ -685,6 +685,13 @@ class WhatsAppManager extends EventEmitter {
         // Get clean phone number of sender, resolving LID if necessary
         const rawSenderJid = message.author || message.from;
         const senderPhone = await this.resolveSenderPhone(rawSenderJid, message, skipSlowLookup);
+        let senderNameHint = '';
+        if (!skipSlowLookup) {
+          try {
+            const c = await message.getContact();
+            if (c) senderNameHint = c.pushname || c.name || c.shortName || '';
+          } catch (e) {}
+        }
 
         // Emit a lightweight raw message event for real-time UI feed only for the configured group
         try {
@@ -693,6 +700,8 @@ class WhatsAppManager extends EventEmitter {
             groupId,
             groupName,
             sender: senderPhone,
+            senderJid: rawSenderJid,
+            senderNameHint,
             messageText: message.body,
             timestamp: msgTimestampISO
           });
@@ -703,41 +712,9 @@ class WhatsAppManager extends EventEmitter {
         console.log(`Processing group message from ${rawSenderJid} (resolved PN: ${senderPhone}): "${message.body || ''}"`);
         
         if (isPhoto) {
-          console.log(`[Selfie Verifier] Media check-in received from +${senderPhone}`);
-          try {
-            const media = await message.downloadMedia();
-            if (media && media.mimetype && media.mimetype.startsWith('image/')) {
-              const selfieRecord = await database.verifyAndSaveSelfie(
-                message.id._serialized,
-                senderPhone,
-                message.body || '', // Caption is contained in message.body
-                media.data, // Base64 content
-                media.mimetype,
-                msgTimestampISO
-              );
-              
-              console.log(`[Selfie Verifier] Media parsed. Status: ${selfieRecord.status}`);
-              this.emit('selfie_received', selfieRecord);
-            }
-          } catch (err) {
-            console.error("[Selfie Verifier] Failed to process media attachment:", err.message);
-          }
+          console.log(`[WhatsApp] Photo message from +${senderPhone} ignored (Selfie Verification retired).`);
         } else if (isLocation) {
-          console.log(`[Location Parser] Location pin received from +${senderPhone}: Lat: ${message.location.latitude}, Lon: ${message.location.longitude}`);
-          try {
-            const updatedSelfie = await database.applyLocationPinToRecentSelfie(
-              senderPhone,
-              message.location.latitude,
-              message.location.longitude,
-              msgTimestampISO
-            );
-            if (updatedSelfie) {
-              console.log(`[Location Parser] Successfully attached GPS coordinates to recent selfie. Status: ${updatedSelfie.status}`);
-              this.emit('selfie_updated', updatedSelfie);
-            }
-          } catch (err) {
-            console.error("[Location Parser] Failed to process location message:", err.message);
-          }
+          console.log(`[WhatsApp] Location pin from +${senderPhone} ignored (Selfie Verification retired).`);
         } else {
           // Standard Text Message Parsing
           let messageText = message.body;
@@ -772,13 +749,36 @@ class WhatsAppManager extends EventEmitter {
           }
 
           const parseResult = parser.parse(messageText, senderPhone, targetTimestampISO);
+          if (parseResult && typeof parseResult === 'object') {
+            parseResult.senderJid = rawSenderJid;
+            parseResult.senderNameHint = senderNameHint;
+            if (Array.isArray(parseResult.items)) {
+              parseResult.items.forEach(item => {
+                if (item && typeof item === 'object') {
+                  item.senderJid = rawSenderJid;
+                  item.senderNameHint = senderNameHint;
+                }
+              });
+            }
+          }
           
           // Store/update log in database
           const loggedRecord = database.recordFromWhatsApp(parseResult, messageText, targetTimestampISO);
+
+          // Optional reaction feedback when enabled in Settings (disabled by default to avoid group noise)
+          try {
+            const settings = database.getSettings();
+            if (settings && settings.whatsappAutoReact && typeof message.react === 'function') {
+              const isOk = parseResult && (parseResult.isSuccess || (Array.isArray(parseResult.items) && parseResult.items.every(i => i.isSuccess)));
+              await message.react(isOk ? '✅' : '❓');
+            }
+          } catch (reactErr) {}
           
           // Emit WebSocket notification to refresh UI
           this.emit('message_received', {
             sender: senderPhone,
+            senderJid: rawSenderJid,
+            senderNameHint,
             groupId,
             groupName,
             messageText: messageText,

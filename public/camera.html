@@ -57,6 +57,10 @@
           <i data-lucide="fingerprint"></i>
           <span>Punches Log</span>
         </button>
+        <button class="nav-item" onclick="switchTab('whatsapp')">
+          <i data-lucide="message-circle"></i>
+          <span>WhatsApp Log</span>
+        </button>
         <button class="nav-item" onclick="switchTab('travel')">
           <i data-lucide="navigation"></i>
           <span>Travel Time Log</span>
@@ -76,10 +80,6 @@
         <button class="nav-item" onclick="switchTab('welders')">
           <i data-lucide="file-spreadsheet"></i>
           <span>Welders Weekly</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('selfies')">
-          <i data-lucide="camera"></i>
-          <span>Selfie Verifications</span>
         </button>
         <button class="nav-item" onclick="switchTab('camera')">
           <i data-lucide="video"></i>
@@ -141,8 +141,9 @@
       
       <!-- TAB 3.75: CAMERA ATTENDANCE VIEW -->
       <div id="tab-camera" class="tab-view active">
-        <!-- Audio chime for successful auto scans -->
-        <audio id="sound-success" src="https://assets.mixkit.co/active_storage/sfx/911/911-84.wav" preload="auto"></audio>
+        <!-- Local audio chimes for successful / unknown scans (offline-safe) -->
+        <audio id="sound-success" src="/sounds/success.wav" preload="auto"></audio>
+        <audio id="sound-error" src="/sounds/error.wav" preload="auto"></audio>
         <div class="glass-card log-panel">
           <div class="card-header flex-header">
             <div class="header-left">
@@ -322,6 +323,44 @@
               <option value="active">Active (Processing Stream)</option>
               <option value="inactive">Inactive (Disabled)</option>
             </select>
+          </div>
+
+          <!-- Stand-in-Box Zone Editor (Entry & Exit) -->
+          <div class="form-group" style="margin-top: 12px; padding: 12px; border: 1px solid var(--glass-border); border-radius: 10px; background: rgba(255,255,255,0.03);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;">
+              <label style="margin: 0; font-weight: 600;">Stand-in-Box Zone (Click 4 corners on snapshot)</label>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="refreshCctvZoneSnapshot()">Load Snapshot</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="clearCctvPunchZone()">Clear Box</button>
+              </div>
+            </div>
+            <div style="position: relative; width: 100%; max-width: 560px; aspect-ratio: 16/9; background: #111; border-radius: 8px; overflow: hidden; cursor: crosshair;">
+              <img id="cctv-zone-img" alt="Snapshot" style="width: 100%; height: 100%; object-fit: fill; display: block;">
+              <canvas id="cctv-zone-canvas" width="640" height="360" onclick="handleCctvZoneClick(event)" style="position: absolute; inset: 0; width: 100%; height: 100%;"></canvas>
+            </div>
+            <span id="cctv-zone-hint" style="font-size: 0.72rem; color: var(--text-tertiary); margin-top: 6px; display: block;">No box drawn — camera uses legacy crossing line.</span>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; align-items: center;">
+              <div>
+                <label for="cctv-dwell-seconds" style="font-size: 0.78rem;">Dwell Time (seconds)</label>
+                <input type="number" id="cctv-dwell-seconds" class="form-control" min="0.2" max="5" step="0.1" value="1.0">
+              </div>
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: normal; margin-top: 18px;">
+                <input type="checkbox" id="cctv-require-face" checked style="width: auto; margin: 0;">
+                <span style="font-size: 0.8rem; color: var(--text-secondary);">Require face detected inside box</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Gate Light / Buzzer Webhook URLs (ESP32 / Shelly Relay) -->
+          <div class="form-row" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px;">
+            <div class="form-group">
+              <label for="cctv-webhook-ok" style="font-size: 0.78rem;">Success Light/Buzzer URL (optional)</label>
+              <input type="text" id="cctv-webhook-ok" class="form-control" placeholder="http://192.168.1.50/trigger?status=ok">
+            </div>
+            <div class="form-group">
+              <label for="cctv-webhook-fail" style="font-size: 0.78rem;">Unknown/Fail Alert URL (optional)</label>
+              <input type="text" id="cctv-webhook-fail" class="form-control" placeholder="http://192.168.1.50/trigger?status=fail">
+            </div>
           </div>
 
           <div class="modal-footer" style="padding-top: 12px; margin-top: 16px; border-top: 1px solid var(--glass-border); display: flex; justify-content: flex-end; gap: 8px;">

@@ -49,8 +49,12 @@ _CUSTOM_FACE_MAPPINGS = {
     "akash_rana": "emp_2058",
     "alex_gigi": "emp_2087",
     "anandhu_sunil": "emp_2029",
+    "anish_kumar_mk": "emp_1796116985275",
     "james_t_m": "emp_2038",
     "prasanth_em": "emp_2025",
+    "ramees": "emp_1795696925228",
+    "ramees_a": "emp_1795696925228",
+    "remees": "emp_1795696925228",
     "ratheesh_ks": "emp_2048",
     "pratheesh_ks": "emp_1002",
     "pratheesh_k_s": "emp_1002",
@@ -102,9 +106,150 @@ def _parse_iso_ts(val):
         return 0.0
 
 
-def get_employee_attendance_state(face_id, data_json_path, target_date=None):
-    """Return 'in', 'out', 'out-for-lunch', or 'none' for the employee's latest attendance state today."""
-    if not face_id or face_id == "unknown" or not data_json_path or not os.path.exists(data_json_path):
+_RUNTIME_STATE_LOCK = threading.Lock()
+_RUNTIME_STATE_CACHE = {"ts": 0.0, "employees": [], "attendanceStates": {}, "date": ""}
+_RUNTIME_STATE_TTL = 10.0
+
+_EVENT_SPOOL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "event_spool")
+_EVENT_SPOOL_LOCK = threading.Lock()
+_EVENT_SPOOL_THREAD_STARTED = False
+
+
+def _fetch_runtime_state(node_server="http://localhost:3000", fallback_sqlite_path=None):
+    """Fetch employees & today's IN/OUT states via loopback HTTP (cached 10s), SQLite RO fallback."""
+    now = time.time()
+    with _RUNTIME_STATE_LOCK:
+        if now - _RUNTIME_STATE_CACHE["ts"] < _RUNTIME_STATE_TTL and _RUNTIME_STATE_CACHE["employees"]:
+            return _RUNTIME_STATE_CACHE["employees"], _RUNTIME_STATE_CACHE["attendanceStates"]
+
+    employees = []
+    states = {}
+    today = datetime.now().strftime("%Y-%m-%d")
+    fetched = False
+    try:
+        resp = requests.get(f"{node_server}/api/cctv/runtime-state", timeout=(1.0, 2.5))
+        if resp.ok:
+            data = resp.json()
+            employees = data.get("employees") or []
+            states = data.get("attendanceStates") or {}
+            today = data.get("date") or today
+            fetched = True
+    except Exception:
+        pass
+
+    if not fetched:
+        db_path = fallback_sqlite_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "attendance.db")
+        if os.path.exists(db_path):
+            try:
+                import sqlite3
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+                try:
+                    for (raw_json,) in conn.execute("SELECT json FROM employees WHERE status IS NULL OR status != 'inactive'"):
+                        employees.append(json.loads(raw_json))
+                    for emp_id, status in conn.execute("SELECT employee_id, status FROM attendance_daily WHERE date = ?", (today,)):
+                        if status in ("checked-in", "late", "Late Check-in"):
+                            states[emp_id] = "in"
+                        elif status == "out-for-lunch":
+                            states[emp_id] = "lunch"
+                        elif status in ("completed", "Early Check-out"):
+                            states[emp_id] = "out"
+                    fetched = True
+                finally:
+                    conn.close()
+            except Exception as sql_err:
+                logger.debug(f"[Runtime State] SQLite RO fallback failed: {sql_err}")
+
+    if fetched:
+        with _RUNTIME_STATE_LOCK:
+            _RUNTIME_STATE_CACHE["ts"] = now
+            _RUNTIME_STATE_CACHE["employees"] = employees
+            _RUNTIME_STATE_CACHE["attendanceStates"] = states
+            _RUNTIME_STATE_CACHE["date"] = today
+        return employees, states
+
+    with _RUNTIME_STATE_LOCK:
+        return _RUNTIME_STATE_CACHE["employees"], _RUNTIME_STATE_CACHE["attendanceStates"]
+
+
+def _spool_cctv_event(url, payload):
+    """Persist failed CCTV event JSON atomically to disk so zero punches are ever lost."""
+    try:
+        os.makedirs(_EVENT_SPOOL_DIR, exist_ok=True)
+        did = str(payload.get("deliveryId") or uuid.uuid4().hex)
+        target = os.path.join(_EVENT_SPOOL_DIR, f"{did}.json")
+        tmp = f"{target}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"url": url, "payload": payload, "queuedAt": time.time()}, f)
+        os.replace(tmp, target)
+        logger.warning(f"[Event Spool] Queued undelivered event {did} ({payload.get('employee_id')}) on disk.")
+    except Exception as err:
+        logger.error(f"[Event Spool] Failed to persist event to disk: {err}")
+
+
+def _flush_event_spool_once():
+    if not os.path.isdir(_EVENT_SPOOL_DIR):
+        return
+    with _EVENT_SPOOL_LOCK:
+        files = sorted(
+            [f for f in os.listdir(_EVENT_SPOOL_DIR) if f.endswith(".json")],
+            key=lambda fn: os.path.getmtime(os.path.join(_EVENT_SPOOL_DIR, fn))
+        )
+    for fn in files[:20]:
+        fpath = os.path.join(_EVENT_SPOOL_DIR, fn)
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                entry = json.load(f)
+            url = entry.get("url")
+            payload = entry.get("payload")
+            if not url or not payload:
+                os.remove(fpath)
+                continue
+            resp = requests.post(url, json=payload, timeout=(3, 12))
+            if resp.status_code < 300 or resp.status_code in (400, 422):
+                os.remove(fpath)
+                logger.info(f"[Event Spool] Flushed {fn} (HTTP {resp.status_code}).")
+            else:
+                # Server error or transient — stop batch and retry next cycle
+                break
+        except (requests.Timeout, requests.ConnectionError):
+            break
+        except Exception as err:
+            logger.debug(f"[Event Spool] Error flushing {fn}: {err}")
+            break
+
+
+def _ensure_event_spool_thread():
+    global _EVENT_SPOOL_THREAD_STARTED
+    with _EVENT_SPOOL_LOCK:
+        if _EVENT_SPOOL_THREAD_STARTED:
+            return
+        _EVENT_SPOOL_THREAD_STARTED = True
+
+    def _loop():
+        while True:
+            try:
+                _flush_event_spool_once()
+            except Exception:
+                pass
+            time.sleep(5.0)
+
+    t = threading.Thread(target=_loop, name="cctv-event-spool", daemon=True)
+    t.start()
+
+
+def get_employee_attendance_state(face_id, data_json_path, target_date=None, node_server="http://localhost:3000"):
+    """Return 'in', 'out', 'out-for-lunch', or 'none' via cached HTTP runtime-state (no data.json lock)."""
+    if not face_id or face_id == "unknown":
+        return "none"
+    employees, states = _fetch_runtime_state(node_server=node_server)
+    employee = _resolve_employee_from_db(face_id, employees)
+    if not employee:
+        return "none"
+    emp_db_id = employee.get("id")
+    if target_date is None or target_date == datetime.now().strftime("%Y-%m-%d"):
+        return states.get(emp_db_id, "none")
+    # Fallback for historical target_date in unit tests / recheck
+    if not data_json_path or not os.path.exists(data_json_path):
         return "none"
     try:
         with open(data_json_path, "r", encoding="utf-8") as f:
@@ -112,14 +257,7 @@ def get_employee_attendance_state(face_id, data_json_path, target_date=None):
     except Exception as err:
         logger.debug(f"[Attendance State] Could not read {data_json_path}: {err}")
         return "none"
-
-    employee = _resolve_employee_from_db(face_id, db.get("employees") or [])
-    if not employee:
-        return "none"
-
-    emp_db_id = employee.get("id")
-    # Attendance records are keyed by local calendar date (matching database.js getLocalDateString)
-    local_date = target_date or datetime.now().strftime("%Y-%m-%d")
+    local_date = target_date
     attendance = db.get("attendance") or []
     record = next(
         (a for a in attendance if a.get("employeeId") == emp_db_id and a.get("date") == local_date),
@@ -685,13 +823,27 @@ def _evaluate_punch_box(cam_key, w, h, curr_leg, body_bbox=None, track=None, is_
     return in_box, cfg
 
 
-def draw_gate_boundary_overlay(frame, cam_name, event_type="entry"):
+def draw_gate_boundary_overlay(frame, cam_name, event_type="entry", custom_punch_zone=None):
     """
-    Draw tailored gate corridor, threshold lines, and labels on frame for all 6 CCTV cameras.
+    Draw custom Stand-in-Box polygon when configured, else tailored gate corridor/lines.
     """
     if frame is None:
         return frame
     h, w = frame.shape[:2]
+    if custom_punch_zone and isinstance(custom_punch_zone, list) and len(custom_punch_zone) >= 3:
+        pts = np.array(
+            [[min(w - 2, max(1, int(w * float(p[0])))), min(h - 2, max(1, int(h * float(p[1]))))] for p in custom_punch_zone],
+            np.int32
+        ).reshape((-1, 1, 2))
+        zone_color = (0, 220, 120) if event_type == 'entry' else (0, 180, 255)
+        overlay = frame.copy()
+        cv2.fillPoly(overlay, [pts], zone_color)
+        cv2.addWeighted(overlay, 0.22, frame, 0.78, 0, frame)
+        cv2.polylines(frame, [pts], True, zone_color, 3)
+        x0, y0 = int(pts[0][0][0]), max(20, int(pts[0][0][1]) - 8)
+        cv2.putText(frame, f"STAND BOX ({event_type.upper()})", (x0, y0),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, zone_color, 2)
+        return frame
     name_lower = (cam_name or "").lower()
     is_entry = 'entrance' in name_lower or 'entry' in name_lower or event_type == 'entry'
     
@@ -1505,17 +1657,14 @@ class CCTVStreamProcessor(threading.Thread):
         """Resolve an embedding key (e.g. 'ramees' or 'ramees_a') to its canonical DB employee id."""
         if not face_id or face_id == "unknown":
             return face_id
-        data_path = getattr(self, "data_json_path", None)
-        if not data_path or not os.path.exists(data_path):
-            return face_id
         try:
-            mtime = os.path.getmtime(data_path)
+            employees, _ = _fetch_runtime_state(node_server=getattr(self, "node_server", "http://localhost:3000"))
             with self._canonical_emp_lock:
-                if self._canonical_emp_mtime != mtime:
-                    with open(data_path, "r", encoding="utf-8") as f:
-                        self._canonical_employees = json.load(f).get("employees", [])
+                emp_sig = len(employees)
+                if self._canonical_emp_mtime != emp_sig:
+                    self._canonical_employees = employees
                     self._canonical_emp_cache = {}
-                    self._canonical_emp_mtime = mtime
+                    self._canonical_emp_mtime = emp_sig
                 if face_id in self._canonical_emp_cache:
                     return self._canonical_emp_cache[face_id]
                 emp = _resolve_employee_from_db(face_id, self._canonical_employees)
@@ -2055,6 +2204,39 @@ class CCTVStreamProcessor(threading.Thread):
 
         return curr_dist < prev_dist and curr_dist < 80.0
 
+    def _evaluate_custom_punch_zone(self, w, h, track, curr_leg, now):
+        """Stand-in-Box dwell logic for Entry & Exit: trigger once after dwelling inside configured polygon."""
+        zone = getattr(self, "punch_zone", None)
+        if not zone or not isinstance(zone, list) or len(zone) < 3:
+            return None  # Not configured — fall back to legacy gate rules
+        poly_px = np.array(
+            [[int(float(pt[0]) * w), int(float(pt[1]) * h)] for pt in zone],
+            dtype=np.float32
+        )
+        inside = cv2.pointPolygonTest(poly_px, (float(curr_leg[0]), float(curr_leg[1])), False) >= 0
+        if inside:
+            track["zone_leave_ts"] = None
+            if track.get("zone_punched", False):
+                return False, None
+            if track.get("zone_enter_ts") is None:
+                track["zone_enter_ts"] = now
+            dwell = now - float(track["zone_enter_ts"])
+            min_dwell = max(0.2, float(getattr(self, "dwell_seconds", 1.0) or 1.0))
+            need_face = bool(getattr(self, "require_face_facing", True))
+            if dwell >= min_dwell and (not need_face or track.get("has_real_face", False)):
+                track["zone_punched"] = True
+                return True, (int(curr_leg[0]), int(curr_leg[1]))
+            return False, None
+        else:
+            track["zone_enter_ts"] = None
+            if track.get("zone_punched", False):
+                if track.get("zone_leave_ts") is None:
+                    track["zone_leave_ts"] = now
+                elif now - float(track["zone_leave_ts"]) >= 2.0:
+                    track["zone_punched"] = False
+                    track["zone_leave_ts"] = None
+            return False, None
+
     def _evaluate_gate2_exit(self, w, h, track, curr_leg, is_fallback=False):
         """Evaluate directional exit crossing for Gate 2 Exit: must exit door and step through foot zone (0.2875..0.6125, 0.8741..0.9852)."""
         if not track.get("has_real_face", False):
@@ -2538,8 +2720,22 @@ class CCTVStreamProcessor(threading.Thread):
             crossing_point = None
             crossing_dir = ""
 
+            # ── 0. CUSTOM STAND-IN-BOX ZONE (Entry & Exit) — takes priority when configured ──
+            _pz = getattr(self, "punch_zone", None)
+            custom_res = self._evaluate_custom_punch_zone(w, h, track, curr_leg, now) if (isinstance(_pz, list) and len(_pz) >= 3) else None
+            if isinstance(custom_res, tuple) and len(custom_res) == 2:
+                in_box_ok, box_pt = custom_res
+                if in_box_ok:
+                    crossed = True
+                    crossing_point = box_pt
+                    crossing_dir = self.event_type if self.event_type in ("entry", "exit") else ("exit" if is_exit_cam else "entry")
+                    logger.info(
+                        f"[{self.name}] [Stand-in-Box] Dwell completed ({float(getattr(self, 'dwell_seconds', 1.0)):.2f}s) "
+                        f"at {crossing_point}. Triggering {crossing_dir} punch."
+                    )
+
             # ── 1, 2, 3, 5 & 6. DESIGNATED IMAGINARY PUNCH BOXES (Gate 1 Entry/Exit, Gate 2 Entry, Gate 3 Entry/Exit) ──
-            if self.name.lower() in _CAMERA_PUNCH_BOXES:
+            elif self.name.lower() in _CAMERA_PUNCH_BOXES:
                 in_box, cfg = _evaluate_punch_box(
                     self.name.lower(), w, h, curr_leg, body_bbox=det.get("body_bbox"), track=track
                 )
@@ -2910,36 +3106,42 @@ class CCTVStreamProcessor(threading.Thread):
             self.report_attendance(emp_id, confidence, jpg_as_text, resolved_event, raw_face_base64=raw_face_base64, video_url="", crossing_time=t_cross)
 
     def report_attendance(self, employee_id, confidence, image_base64_raw, event_type=None, status=None, raw_face_base64="", video_url="", crossing_time=None):
+        _ensure_event_spool_thread()
+        url = f"{self.node_server}/api/face/cctv-event"
+        payload = {
+            'employee_id': employee_id,
+            'deliveryId': uuid.uuid4().hex,
+            'timestamp': datetime.fromtimestamp(crossing_time or time.time(), timezone.utc).isoformat(),
+            'confidence': confidence,
+            'camera_id': self.camera_id,
+            'camera_name': self.name,
+            'site_name': self.site_name,
+            'event_type': event_type or self.event_type,
+            'status': status,
+            'image_base64': image_base64_raw,
+            'raw_face_base64': raw_face_base64,
+            'video_url': video_url
+        }
         try:
-            url = f"{self.node_server}/api/face/cctv-event"
-            payload = {
-                'employee_id': employee_id,
-                'deliveryId': uuid.uuid4().hex,
-                'timestamp': datetime.fromtimestamp(crossing_time or time.time(), timezone.utc).isoformat(),
-                'confidence': confidence,
-                'camera_id': self.camera_id,
-                'camera_name': self.name,
-                'site_name': self.site_name,
-                'event_type': event_type or self.event_type,
-                'status': status,
-                'image_base64': image_base64_raw,
-                'raw_face_base64': raw_face_base64,
-                'video_url': video_url
-            }
             for attempt in range(3):
                 try:
                     resp = requests.post(url, json=payload, timeout=(3, 12))
                     if resp.status_code < 500 or attempt == 2:
+                        if resp.status_code >= 500:
+                            _spool_cctv_event(url, payload)
+                            return
                         resp.raise_for_status()
                         result = resp.json()
                         logger.info(f"[{self.name}] Attendance response: {result.get('status', 'recorded')}")
                         return
                 except (requests.Timeout, requests.ConnectionError):
                     if attempt == 2:
-                        raise
+                        _spool_cctv_event(url, payload)
+                        return
                 time.sleep(2 ** attempt)
         except Exception as e:
             logger.error(f"[{self.name}] Failed to report attendance to Node server: {e}")
+            _spool_cctv_event(url, payload)
 
     def detect_motion_and_track(self, frame, now):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -3108,18 +3310,21 @@ class CCTVStreamProcessor(threading.Thread):
         self.running = False
 
 
-def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=0.42, node_server="http://localhost:3000", invert_direction=False, y_line_percent=None, ignore_roi=None):
+def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=0.42, node_server="http://localhost:3000", invert_direction=False, y_line_percent=None, ignore_roi=None, punch_zone=None, dwell_seconds=1.0, require_face_facing=True):
+    effective_threshold = max(float(threshold), 0.42)
     with active_cameras_lock:
         if camera_id in active_cameras:
             existing = active_cameras[camera_id]
-            # Check if camera is alive and configuration parameters match
+            # Check if camera is alive and configuration parameters match (compare clamped threshold!)
             if (existing.running and existing.is_alive() and
                 existing.source == source and
                 existing.name == name and
-                existing.threshold == threshold and
+                abs(existing.threshold - effective_threshold) < 1e-6 and
                 existing.invert_direction == invert_direction and
                 getattr(existing, '_y_line_percent', None) == y_line_percent and
-                getattr(existing, 'ignore_roi', None) == (ignore_roi or [])):
+                getattr(existing, 'ignore_roi', None) == (ignore_roi or []) and
+                getattr(existing, 'punch_zone', None) == (punch_zone or None) and
+                abs(float(getattr(existing, 'dwell_seconds', 1.0)) - float(dwell_seconds or 1.0)) < 1e-6):
                 logger.info(f"Camera thread {camera_id} is already running with identical configuration. Skipping restart.")
                 return True
                 
@@ -3130,8 +3335,11 @@ def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=
                 logger.warning(f"Old camera thread {camera_id} did not stop within 5 seconds. Forcing removal from active cache.")
             del active_cameras[camera_id]
             
-        processor = CCTVStreamProcessor(camera_id, name, source, site_name, event_type, threshold, node_server, invert_direction, ignore_roi=ignore_roi)
+        processor = CCTVStreamProcessor(camera_id, name, source, site_name, event_type, effective_threshold, node_server, invert_direction, ignore_roi=ignore_roi)
         processor._y_line_percent = y_line_percent  # None = use default; float = override
+        processor.punch_zone = punch_zone or None
+        processor.dwell_seconds = float(dwell_seconds or 1.0)
+        processor.require_face_facing = bool(require_face_facing)
         processor.daemon = True
         processor.start()
         active_cameras[camera_id] = processor

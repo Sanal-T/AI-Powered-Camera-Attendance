@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WhatsApp Attendance Log — Antigravity</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="lucide.min.js"></script>
+</head>
+<body>
+  <div class="app-container">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-icon"><img src="logo.jpg" alt="Logo" style="width:100%;height:100%;object-fit:cover;border-radius:10px;"></div>
+          <div class="brand-text">
+            <h2>Interext</h2>
+            <span>Attendance Tracker</span>
+          </div>
+        </div>
+      </div>
+      <nav class="sidebar-nav">
+        <button class="nav-item" onclick="location.href='/'">
+          <i data-lucide="layout-dashboard"></i>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/logs'">
+          <i data-lucide="clipboard-list"></i>
+          <span>Attendance Log</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/punches'">
+          <i data-lucide="fingerprint"></i>
+          <span>Punches Log</span>
+        </button>
+        <button class="nav-item active" onclick="location.href='/whatsapp'">
+          <i data-lucide="message-circle"></i>
+          <span>WhatsApp Log</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/travel'">
+          <i data-lucide="navigation"></i>
+          <span>Travel Time Log</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/profiles'">
+          <i data-lucide="user-circle"></i>
+          <span>Employee Profiles</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/employees'">
+          <i data-lucide="users"></i>
+          <span>Workers Registry</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/payroll'">
+          <i data-lucide="wallet"></i>
+          <span>Monthly Payroll</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/welders'">
+          <i data-lucide="file-spreadsheet"></i>
+          <span>Welders Weekly</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/camera'">
+          <i data-lucide="video"></i>
+          <span>Camera Attendance</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/unknown'">
+          <i data-lucide="shield-alert"></i>
+          <span>Unknown Visitors</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/sites'">
+          <i data-lucide="map-pin"></i>
+          <span>Work Sites</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/holidays'">
+          <i data-lucide="calendar"></i>
+          <span>Holiday Calendar</span>
+        </button>
+        <button class="nav-item" onclick="location.href='/settings'">
+          <i data-lucide="sliders"></i>
+          <span>Settings</span>
+        </button>
+      </nav>
+    </aside>
+
+    <main class="main-content">
+      <header class="top-header">
+        <div class="header-left-group">
+          <div class="header-welcome">
+            <h1>WhatsApp Attendance Log</h1>
+            <p>All attendance punches received via WhatsApp plus 1-click sender phone/LID linking for time-only messages.</p>
+          </div>
+        </div>
+      </header>
+
+      <div class="glass-card log-panel" style="margin-bottom: 20px;">
+        <div class="card-header flex-header">
+          <div class="header-left">
+            <h3><i data-lucide="message-circle"></i> WhatsApp Punches</h3>
+            <p id="wa-punches-count">Loading...</p>
+          </div>
+          <div class="header-right flex-filters" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <input type="date" id="wa-start-date" class="form-control" style="width:auto;" onchange="loadWhatsappPunches()">
+            <input type="date" id="wa-end-date" class="form-control" style="width:auto;" onchange="loadWhatsappPunches()">
+            <input type="text" id="wa-search" class="form-control" style="width:220px;" placeholder="Search worker, site, text..." oninput="loadWhatsappPunches()">
+            <button class="btn btn-secondary btn-icon" onclick="loadWhatsappPunches(); loadWhatsappPending();"><i data-lucide="refresh-cw"></i> Refresh</button>
+          </div>
+        </div>
+        <div class="overflow-x">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Time</th>
+                <th>Employee</th>
+                <th>Type</th>
+                <th>Site</th>
+                <th>Raw WhatsApp Message</th>
+              </tr>
+            </thead>
+            <tbody id="wa-punches-body">
+              <tr><td colspan="6" style="text-align:center;">Loading WhatsApp punches...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="glass-card log-panel">
+        <div class="card-header flex-header">
+          <div class="header-left">
+            <h3><i data-lucide="alert-circle"></i> Unresolved WhatsApp Messages (1-Click Phone Linker)</h3>
+            <p>Assign an employee once with "Save phone/LID" checked so future time-only messages auto-match.</p>
+          </div>
+          <span id="wa-pending-count" class="badge">0 pending</span>
+        </div>
+        <div class="overflow-x">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Sender Phone / Hint</th>
+                <th>Message</th>
+                <th>Reason</th>
+                <th>Assign &amp; Link</th>
+              </tr>
+            </thead>
+            <tbody id="wa-pending-body">
+              <tr><td colspan="5" style="text-align:center;">Loading pending messages...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    lucide.createIcons();
+  </script>
+  <script src="whatsapp_tab.js"></script>
+</body>
+</html>

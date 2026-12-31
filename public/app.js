@@ -934,7 +934,8 @@ function registerSocketEvents() {
     }
     // Render visual floating toast for background CCTV matches
     if (event.status === 'recognized') {
-      showFloatingNotification(event.employeeName, event.matchConfidence || 0.8, event.eventType);
+      const conf = typeof event.confidence === 'number' ? event.confidence : (typeof event.matchConfidence === 'number' ? event.matchConfidence : 0.8);
+      showFloatingNotification(event.employeeName, conf, event.eventType);
     }
   });
   
@@ -954,6 +955,11 @@ function registerSocketEvents() {
     // Only refresh if already on the unknown tab and only silently
     if (state.activeTab === 'unknown') {
       refreshUnknownDetections();
+    }
+    const errChime = document.getElementById('sound-error');
+    if (errChime) {
+      errChime.currentTime = 0;
+      errChime.play().catch(() => {});
     }
     TransactionManager.showStatusToast("Unknown visitor detected on CCTV camera!", true);
   });
@@ -1511,12 +1517,20 @@ function matchesAttendanceStatusFilter(row, statusFilter) {
 function applyFiltersLogs() {
   const searchQuery = document.getElementById('log-search-input')?.value.toLowerCase().trim() || '';
   const statusFilter = document.getElementById('log-filter-status')?.value || '';
+  const sourceFilter = (document.getElementById('log-filter-source')?.value || '').toLowerCase();
   const siteFilter = document.getElementById('log-filter-site')?.value || '';
   
   let filtered = [...state.attendance];
   
   if (statusFilter) {
     filtered = filtered.filter(row => matchesAttendanceStatusFilter(row, statusFilter));
+  }
+  
+  if (sourceFilter) {
+    filtered = filtered.filter(row => {
+      if (String(row.source || '').toLowerCase() === sourceFilter) return true;
+      return Array.isArray(row.punches) && row.punches.some(p => p && String(p.source || '').toLowerCase() === sourceFilter);
+    });
   }
   
   if (siteFilter) {
@@ -1699,12 +1713,20 @@ function applyFiltersPunches() {
   const searchQuery = document.getElementById('punches-search-input')?.value.toLowerCase().trim() || '';
   const siteFilter = document.getElementById('punches-filter-site')?.value || '';
   const statusFilter = document.getElementById('punches-filter-status')?.value || '';
+  const sourceFilter = (document.getElementById('punches-filter-source')?.value || '').toLowerCase();
   const countFilter = document.getElementById('punches-filter-count')?.value || '';
   
   let filtered = [...state.attendance];
   
   if (statusFilter) {
     filtered = filtered.filter(row => matchesAttendanceStatusFilter(row, statusFilter));
+  }
+  
+  if (sourceFilter) {
+    filtered = filtered.filter(row => {
+      if (String(row.source || '').toLowerCase() === sourceFilter) return true;
+      return Array.isArray(row.punches) && row.punches.some(p => p && String(p.source || '').toLowerCase() === sourceFilter);
+    });
   }
   
   if (countFilter) {
@@ -5312,6 +5334,14 @@ async function loadPayrollSheet() {
         modeSelect.value = currentModeSelection;
       }
     }
+    const topModeSelect = document.getElementById('pay-filter-mode');
+    if (topModeSelect) {
+      const prevTopMode = topModeSelect.value;
+      topModeSelect.innerHTML = '<option value="">-- All Modes of Work --</option>' + modes.map(m => `<option value="${m}">${m}</option>`).join('');
+      if (prevTopMode && modes.includes(prevTopMode)) {
+        topModeSelect.value = prevTopMode;
+      }
+    }
     const companies = [...new Set(res.map(r => r.company).filter(Boolean))].sort();
     const companySelect = document.getElementById('pay-col-filter-company');
     if (companySelect) {
@@ -5352,10 +5382,39 @@ function updatePayrollTotalSum() {
   }
 }
 
+// Monthly Payroll View Mode Switcher (keeps all 27 DOM columns intact for calculations & Excel parity)
+window.setPayrollViewMode = function(mode) {
+  const table = document.getElementById('payroll-table');
+  if (!table) return;
+  const cleanMode = (mode === 'office' || mode === 'full') ? mode : 'compact';
+  table.classList.remove('payroll-view-compact', 'payroll-view-office', 'payroll-view-full');
+  table.classList.add(`payroll-view-${cleanMode}`);
+  document.querySelectorAll('.payroll-mode-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === cleanMode);
+  });
+  try { localStorage.setItem('payrollViewMode', cleanMode); } catch (_) {}
+  const footLabel = table.querySelector('tfoot tr td:first-child');
+  if (footLabel) {
+    if (cleanMode === 'compact') footLabel.colSpan = 10;
+    else if (cleanMode === 'office') footLabel.colSpan = 18;
+    else footLabel.colSpan = 24;
+  }
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+  if (document.getElementById('payroll-table')) {
+    let savedMode = 'compact';
+    try { savedMode = localStorage.getItem('payrollViewMode') || 'compact'; } catch (_) {}
+    window.setPayrollViewMode(savedMode);
+  }
+});
+
 // Monthly Payroll Filter Engine & Column-level Matching
 function applyFiltersPayroll() {
   const filterInputs = document.querySelectorAll('.payroll-col-filter');
   const activeFilters = [];
+  const topSearchVal = (document.getElementById('pay-search-input')?.value || '').toLowerCase().trim();
+  const topModeVal = (document.getElementById('pay-filter-mode')?.value || '').toLowerCase().trim();
   
   filterInputs.forEach(input => {
     const val = input.value.toLowerCase().trim();
@@ -5379,6 +5438,21 @@ function applyFiltersPayroll() {
     if (tr.cells.length === 1 && tr.cells[0].colSpan > 10) return; // ignore loading spinner row
     
     let matchesAll = true;
+    
+    if (topSearchVal) {
+      const idText = (tr.cells[1]?.textContent || '').toLowerCase();
+      const nameText = (tr.cells[2]?.textContent || '').toLowerCase();
+      const modeText = (tr.cells[0]?.textContent || '').toLowerCase();
+      if (!idText.includes(topSearchVal) && !nameText.includes(topSearchVal) && !modeText.includes(topSearchVal)) {
+        matchesAll = false;
+      }
+    }
+    if (matchesAll && topModeVal) {
+      const modeText = (tr.cells[0]?.textContent || '').toLowerCase().trim();
+      if (modeText !== topModeVal) {
+        matchesAll = false;
+      }
+    }
     
     for (const filter of activeFilters) {
       const cell = tr.cells[filter.colIdx];
@@ -5674,7 +5748,6 @@ function recalculatePayrollRow(inputEl) {
   
   updateCell('.cell-working-days', workingDays, false);
   updateCell('.cell-daily-wages', dailyRate);
-  updateCell('.cell-amount', amount);
   updateCell('.cell-ot-payout', otPayout);
   updateCell('.cell-travel-time-payout', travelTimePayout);
   updateCell('.cell-extra-days-amount', extraDaysAmount);
@@ -5755,11 +5828,12 @@ function exportPayrollExcelSheet() {
   let downloadUrl = `/api/export/payroll/excel?startDate=${startEl.value}&endDate=${endEl.value}`;
   
   // Pass active filters to customize the exported excel sheet!
-  const modeVal = document.getElementById('pay-col-filter-mode')?.value || '';
+  const modeVal = document.getElementById('pay-filter-mode')?.value || document.getElementById('pay-col-filter-mode')?.value || '';
   if (modeVal) downloadUrl += `&mode=${encodeURIComponent(modeVal)}`;
   
-  const nameInput = document.querySelector('.payroll-col-filter[data-col-idx="3"]');
-  const nameSearch = nameInput ? nameInput.value.trim() : '';
+  const topSearch = document.getElementById('pay-search-input')?.value.trim() || '';
+  const nameInput = document.querySelector('.payroll-col-filter[data-col-idx="2"]');
+  const nameSearch = topSearch || (nameInput ? nameInput.value.trim() : '');
   if (nameSearch) downloadUrl += `&search=${encodeURIComponent(nameSearch)}`;
   
   window.location.href = downloadUrl;
@@ -7685,6 +7759,74 @@ async function loadCctvCameras() {
   if (window.lucide) window.lucide.createIcons();
 }
 
+let _editingPunchZone = [];
+
+function _drawCctvZoneOverlay() {
+  const canvas = document.getElementById('cctv-zone-canvas');
+  const hint = document.getElementById('cctv-zone-hint');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (_editingPunchZone.length > 0) {
+    ctx.beginPath();
+    _editingPunchZone.forEach((pt, idx) => {
+      const x = pt[0] * canvas.width;
+      const y = pt[1] * canvas.height;
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    if (_editingPunchZone.length >= 3) {
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    _editingPunchZone.forEach((pt, idx) => {
+      const x = pt[0] * canvas.width;
+      const y = pt[1] * canvas.height;
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#10b981';
+      ctx.fillText(String(idx + 1), x + 7, y - 5);
+    });
+  }
+  if (hint) {
+    if (_editingPunchZone.length === 0) hint.textContent = 'No box drawn — camera uses legacy crossing line.';
+    else if (_editingPunchZone.length < 4) hint.textContent = `${_editingPunchZone.length}/4 corners placed — click snapshot to add corner.`;
+    else hint.textContent = 'Stand-in-Box active (4 corners saved on Save Camera).';
+  }
+}
+
+window.handleCctvZoneClick = function(ev) {
+  const canvas = document.getElementById('cctv-zone-canvas');
+  if (!canvas) return;
+  if (_editingPunchZone.length >= 4) _editingPunchZone = [];
+  const rect = canvas.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, Number(((ev.clientX - rect.left) / rect.width).toFixed(4))));
+  const ny = Math.max(0, Math.min(1, Number(((ev.clientY - rect.top) / rect.height).toFixed(4))));
+  _editingPunchZone.push([nx, ny]);
+  _drawCctvZoneOverlay();
+};
+
+window.clearCctvPunchZone = function() {
+  _editingPunchZone = [];
+  _drawCctvZoneOverlay();
+};
+
+window.refreshCctvZoneSnapshot = function() {
+  const idVal = document.getElementById('cctv-id')?.value;
+  const img = document.getElementById('cctv-zone-img');
+  if (!img) return;
+  if (idVal) {
+    img.src = `/api/cctv/snapshot/${encodeURIComponent(idVal)}?max_width=640&quality=75&t=${Date.now()}`;
+  } else {
+    img.removeAttribute('src');
+  }
+};
+
 function openAddCctvModal() {
   document.getElementById('cctv-modal-title').textContent = "Add New CCTV Camera";
   document.getElementById('cctv-id').value = '';
@@ -7693,6 +7835,13 @@ function openAddCctvModal() {
   document.getElementById('cctv-event-type').value = 'auto';
   document.getElementById('cctv-status').value = 'active';
   document.getElementById('cctv-invert-direction').checked = false;
+  if (document.getElementById('cctv-dwell-seconds')) document.getElementById('cctv-dwell-seconds').value = '1.0';
+  if (document.getElementById('cctv-require-face')) document.getElementById('cctv-require-face').checked = true;
+  if (document.getElementById('cctv-webhook-ok')) document.getElementById('cctv-webhook-ok').value = '';
+  if (document.getElementById('cctv-webhook-fail')) document.getElementById('cctv-webhook-fail').value = '';
+  _editingPunchZone = [];
+  _drawCctvZoneOverlay();
+  refreshCctvZoneSnapshot();
   
   const presetSelect = document.getElementById('cctv-preset');
   if (presetSelect) presetSelect.value = '';
@@ -7710,6 +7859,13 @@ function openEditCctvModal(cam) {
   document.getElementById('cctv-event-type').value = cam.eventType;
   document.getElementById('cctv-status').value = cam.status;
   document.getElementById('cctv-invert-direction').checked = !!cam.invertDirection;
+  if (document.getElementById('cctv-dwell-seconds')) document.getElementById('cctv-dwell-seconds').value = cam.dwellSeconds ?? 1.0;
+  if (document.getElementById('cctv-require-face')) document.getElementById('cctv-require-face').checked = cam.requireFaceFacing !== false;
+  if (document.getElementById('cctv-webhook-ok')) document.getElementById('cctv-webhook-ok').value = cam.onRecognizedUrl || '';
+  if (document.getElementById('cctv-webhook-fail')) document.getElementById('cctv-webhook-fail').value = cam.onUnknownUrl || '';
+  _editingPunchZone = Array.isArray(cam.punchZone) ? cam.punchZone.map(p => [Number(p[0]), Number(p[1])]) : [];
+  _drawCctvZoneOverlay();
+  refreshCctvZoneSnapshot();
   
   const presetSelect = document.getElementById('cctv-preset');
   if (presetSelect) presetSelect.value = '';
@@ -7784,7 +7940,12 @@ async function handleCctvSubmit(event) {
       siteId: siteVal,
       eventType: eventTypeVal,
       status: statusVal,
-      invertDirection: invertVal
+      invertDirection: invertVal,
+      punchZone: _editingPunchZone.length >= 3 ? _editingPunchZone : null,
+      dwellSeconds: Number(document.getElementById('cctv-dwell-seconds')?.value || 1.0),
+      requireFaceFacing: document.getElementById('cctv-require-face')?.checked !== false,
+      onRecognizedUrl: (document.getElementById('cctv-webhook-ok')?.value || '').trim(),
+      onUnknownUrl: (document.getElementById('cctv-webhook-fail')?.value || '').trim()
     };
 
     console.log("[CCTV Submit] Submitting camera payload to server:", camera);
