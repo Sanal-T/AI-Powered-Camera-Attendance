@@ -1,3 +1,5 @@
+const phones = require('./public/phone-match');
+const hybrid = require('./hybrid');
 const database = require('./database');
 
 function getLocalDateString(dateInput = new Date()) {
@@ -131,30 +133,17 @@ function spellCorrectWord(word, employees = [], sites = []) {
 }
 
 // Smart, typo-tolerant first-name, initial-based, and space-free matching for employee directory
+// Phone normalization helper: compare last 10 digits so 91XXXXXXXXXX matches XXXXXXXXXX
 function smartNameMatch(part, validEmployees) {
 
   if (!part) return null;
   const cleanPart = part.toLowerCase().trim().replace(/[^a-z\s]/g, '');
   if (cleanPart.length < 2) return null;
 
-  const cleanPartNoSpace = cleanPart.replace(/\s+/g, '');
 
-  let bestEmp = null;
-  let bestScore = 0.0;
-
-  // Step 1: Check for exact match or exact space-free match (catches Sunilrana vs Sunil Rana)
-  for (const emp of validEmployees) {
-    if (!emp || !emp.name) continue;
-    const cleanEmpName = emp.name.toLowerCase().trim().replace(/[^a-z\s]/g, '');
-    const cleanEmpNameNoSpace = cleanEmpName.replace(/\s+/g, '');
-
-    if (cleanPart === cleanEmpName) {
-      return { emp, score: 1.0 };
-    }
-    if (cleanPartNoSpace === cleanEmpNameNoSpace) {
-      return { emp, score: 1.0 };
-    }
-  }
+  const exact = hybrid.candidates(part.trim(),validEmployees);
+  if (exact.length === 1) return {emp:exact[0], score:1};
+  if (exact.length > 1) return null;
 
   // Step 2: Check for initials matching (e.g. "Abhishek S" matches "Abhishek Shaji", "James T" matches "James TM")
   const partWords = cleanPart.split(/\s+/);
@@ -185,70 +174,6 @@ function smartNameMatch(part, validEmployees) {
       if (matches.length === 1) {
         return { emp: matches[0], score: 0.98 };
       }
-    }
-  }
-
-  // Step 3: Check for unique single-word first-name match (e.g. "Anoop", "Aneesh")
-  if (partWords.length === 1) {
-    const singleWord = partWords[0];
-    const matches = [];
-    for (const emp of validEmployees) {
-      if (!emp || !emp.name) continue;
-      const cleanEmpName = emp.name.toLowerCase().trim().replace(/[^a-z\s]/g, '');
-      const empWords = cleanEmpName.split(/\s+/);
-      if (empWords.includes(singleWord)) {
-        matches.push(emp);
-      }
-    }
-    if (matches.length === 1) {
-      return { emp: matches[0], score: 0.95 };
-    }
-  }
-
-  // Step 4: Fuzzy match with space-free typo-tolerance AND first-name comparison (handles Abishek vs Abhishek Shaji)
-  for (const emp of validEmployees) {
-    if (!emp || !emp.name) continue;
-    const cleanEmpName = emp.name.toLowerCase().trim().replace(/[^a-z\s]/g, '');
-    const cleanEmpNameNoSpace = cleanEmpName.replace(/\s+/g, '');
-    const empWords = cleanEmpName.split(/\s+/);
-    const cleanEmpFirstName = empWords[0];
-
-    // Standard string similarity vs full name
-    const scoreStandard = stringSimilarity(cleanPart, cleanEmpName);
-
-    // Standard string similarity vs first name
-    let scoreFirstName = 0.0;
-    if (cleanEmpFirstName) {
-      scoreFirstName = stringSimilarity(cleanPart, cleanEmpFirstName);
-      // Give a tiny penalty to first-name-only matches if they aren't exact, to prioritize full matches
-      if (cleanPart !== cleanEmpFirstName) {
-        scoreFirstName -= 0.02;
-      }
-    }
-
-    // Space-free similarity vs full name (handles Sunilrana vs Sunil Rana)
-    let scoreSpaceFree = 0.0;
-    if (cleanPartNoSpace.length > 0 && cleanEmpNameNoSpace.length > 0) {
-      const distance = levenshteinDistance(cleanPartNoSpace, cleanEmpNameNoSpace);
-      const maxLength = Math.max(cleanPartNoSpace.length, cleanEmpNameNoSpace.length);
-      scoreSpaceFree = Number((1.0 - distance / maxLength).toFixed(2));
-    }
-
-    const score = Math.max(scoreStandard, scoreFirstName, scoreSpaceFree);
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestEmp = emp;
-    }
-  }
-
-  if (bestEmp) {
-    const bestEmpNameClean = bestEmp.name.replace(/[^a-z]/gi, '').toLowerCase();
-    const threshold = Math.min(bestEmpNameClean.length, cleanPartNoSpace.length) <= 5 ? 0.90 : 0.85;
-    const finalThreshold = Math.max(bestEmpNameClean.length, cleanPartNoSpace.length) >= 8 ? 0.80 : threshold;
-
-    if (bestScore >= finalThreshold) {
-      return { emp: bestEmp, score: bestScore };
     }
   }
 
@@ -330,12 +255,27 @@ function extractTargetDates(text, messageTimestamp = null) {
   // Check for explicit date matches first, e.g. "25/05/2026", "25-05-2026", "25/05"
   const explicitDates = [];
   const fullDateRegex = /\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b/g;
+  const refYear = refDate.getFullYear();
+  const maxFuture = new Date(refDate.getTime() + 7 * 24 * 60 * 60 * 1000);
   let match;
   while ((match = fullDateRegex.exec(text)) !== null) {
-    let day = parseInt(match[1]);
-    let month = parseInt(match[2]);
-    let year = parseInt(match[3]);
+    const day = parseInt(match[1], 10);
+    const month = parseInt(match[2], 10);
+    let year = parseInt(match[3], 10);
     if (year < 100) year += 2000;
+    if (month < 1 || month > 12 || day < 1 || day > 31) continue;
+    // Reject typoed ancient or far-future years (e.g. 3/7/27, 17/6/16, 07-11-12)
+    if (year < refYear - 1 || year > refYear + 1) {
+      console.warn(`[Parser] Ignoring implausible explicit date ${day}/${month}/${year} (refYear=${refYear})`);
+      continue;
+    }
+    const candidate = new Date(year, month - 1, day);
+    if (candidate.getFullYear() !== year || candidate.getMonth() !== month - 1 || candidate.getDate() !== day) continue;
+    if (candidate > maxFuture) {
+      console.warn(`[Parser] Clamping future explicit date ${day}/${month}/${year} to message date ${todayStr}`);
+      explicitDates.push(todayStr);
+      continue;
+    }
     const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     explicitDates.push(dateStr);
   }
@@ -551,8 +491,8 @@ class AttendanceParser {
     const containsAnandhu = /\b(anandhu|ananthu|anadhu|anathu)\b/i.test(cleanLine);
 
     if (containsAkhil) {
-      const cleanSender = rawSender ? rawSender.replace(/\D/g, '') : "";
-      if (cleanSender === '918921773873' && isLeave) {
+      const cleanSender = phones.key(rawSender);
+      if (cleanSender === '8921773873' && isLeave) {
         // Office worker Akhil P Kumar reporting leave
         validEmployees = validEmployees.filter(e => e.id !== 'emp_IN063');
       } else {
@@ -562,8 +502,8 @@ class AttendanceParser {
     }
 
     if (containsAnandhu) {
-      const cleanSender = rawSender ? rawSender.replace(/\D/g, '') : "";
-      if (cleanSender === '917558835311') {
+      const cleanSender = phones.key(rawSender);
+      if (cleanSender === '7558835311') {
         // Message sent by Anandhu Sunil himself -> map to Anandhu Sunil
         validEmployees = validEmployees.filter(e => e.id !== 'emp_IN064');
       } else {
@@ -601,16 +541,49 @@ class AttendanceParser {
     // Clean up punctuation and spacing
     nameLineClean = nameLineClean.replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
 
-    // Try exact substring first (e.g. "Maya Sunil" in the line)
-    const exactSub = validEmployees
-      .map(e => ({ emp: e, idx: cleanLine.toLowerCase().indexOf(e.name.toLowerCase()) }))
-      .filter(res => res.idx >= 0)
-      .sort((a, b) => b.emp.name.length - a.emp.name.length); // longest name match first
+    // Try supervisor shorthand Employee ID first (e.g. "#2045 8:30-5:30" or "#IN048 9 to 6")
+    const empIdTagMatch = cleanLine.match(/#([a-z0-9_-]{2,16})\b/i);
+    if (empIdTagMatch) {
+      const targetCode = empIdTagMatch[1].toLowerCase();
+      const idMatched = validEmployees.find(e =>
+        (e.userId && String(e.userId).toLowerCase() === targetCode) ||
+        (e.id && String(e.id).toLowerCase() === `emp_${targetCode}`) ||
+        (e.id && String(e.id).toLowerCase() === targetCode)
+      );
+      if (idMatched) {
+        matchedEmployee = idMatched;
+        employeeConfidence = 1.0;
+        extractedName = idMatched.name;
+      }
+    }
 
-    if (exactSub.length > 0) {
-      matchedEmployee = exactSub[0].emp;
-      employeeConfidence = 1.0;
-      extractedName = matchedEmployee.name;
+    // Try employee aliases if configured
+    if (!matchedEmployee) {
+      const lowerCleanLine = cleanLine.toLowerCase();
+      for (const e of validEmployees) {
+        if (!Array.isArray(e.aliases)) continue;
+        const hitAlias = e.aliases.find(a => a && String(a).trim().length >= 2 && lowerCleanLine.includes(String(a).trim().toLowerCase()));
+        if (hitAlias) {
+          matchedEmployee = e;
+          employeeConfidence = 0.98;
+          extractedName = e.name;
+          break;
+        }
+      }
+    }
+
+    // Try exact substring first (e.g. "Maya Sunil" in the line)
+    if (!matchedEmployee) {
+      const exactSub = validEmployees
+        .map(e => ({ emp: e, idx: cleanLine.toLowerCase().indexOf(e.name.toLowerCase()) }))
+        .filter(res => res.idx >= 0)
+        .sort((a, b) => b.emp.name.length - a.emp.name.length); // longest name match first
+
+      if (exactSub.length > 0) {
+        matchedEmployee = exactSub[0].emp;
+        employeeConfidence = 1.0;
+        extractedName = matchedEmployee.name;
+      }
     }
 
     // Try smart name matching on delimiters split of nameLineClean
@@ -659,26 +632,26 @@ class AttendanceParser {
       }
     }
 
-    // Check sender phone mapping if rawSender is provided
-    if (rawSender) {
-      const cleanSender = rawSender.replace(/\D/g, '');
-      if (cleanSender) {
-        const phoneMatchedEmployee = validEmployees.find(e => e.phone && e.phone.replace(/\D/g, '') === cleanSender);
-        if (phoneMatchedEmployee) {
-          // If no employee was matched in the text, or if the text match is weak (confidence < 0.95)
-          // ONLY override if the matched name is close to the phone-matched name, to prevent supervisors from overriding reported workers
-          let shouldOverride = !matchedEmployee;
-          if (matchedEmployee && employeeConfidence < 0.95) {
-            const similarity = stringSimilarity(matchedEmployee.name, phoneMatchedEmployee.name);
-            if (similarity >= 0.60) {
-              shouldOverride = true;
-            }
+    // A name supplied by a supervisor must never fall back to the supervisor's phone.
+    const unresolvedName = !matchedEmployee && (empIdTagMatch || parts.some(p=>hybrid.candidates(p,validEmployees).length > 1));
+    if (unresolvedName) return {isSuccess:false, rawSender, reason:'Ambiguous name or unknown employee ID', extractedName:nameLineClean};
+    const namedReport = /^[\p{L}\p{M} .'-]+,\s*[^,]+,.*\d/u.test(cleanLine.trim());
+    if (rawSender && !namedReport) {
+      const phoneMatchedEmployee = phones.unique(rawSender, employees);
+      if (phoneMatchedEmployee) {
+        // If no employee was matched in the text, or if the text match is weak (confidence < 0.95)
+        // ONLY override if the matched name is close to the phone-matched name, to prevent supervisors from overriding reported workers
+        let shouldOverride = !matchedEmployee;
+        if (matchedEmployee && employeeConfidence < 0.95) {
+          const similarity = stringSimilarity(matchedEmployee.name, phoneMatchedEmployee.name);
+          if (similarity >= 0.60) {
+            shouldOverride = true;
           }
-          if (shouldOverride) {
-            matchedEmployee = phoneMatchedEmployee;
-            employeeConfidence = 1.0;
-            extractedName = phoneMatchedEmployee.name;
-          }
+        }
+        if (shouldOverride) {
+          matchedEmployee = phoneMatchedEmployee;
+          employeeConfidence = 1.0;
+          extractedName = phoneMatchedEmployee.name;
         }
       }
     }
@@ -1043,16 +1016,13 @@ class AttendanceParser {
     let matchedEmployee = null;
     let employeeConfidence = 0.0;
 
-    // 1. Try phone-based lookup first (most reliable — sender is known)
-    if (rawSender) {
-      const cleanSender = rawSender.replace(/\D/g, '');
-      if (cleanSender) {
-        const phoneMatchedEmployee = employees.find(e => e.phone && e.phone.replace(/\D/g, '') === cleanSender);
-        if (phoneMatchedEmployee) {
-          matchedEmployee = phoneMatchedEmployee;
-          employeeConfidence = 1.0;
-          if (!name) name = phoneMatchedEmployee.name;
-        }
+    // Phone fallback applies only to self-reports without an explicit worker.
+    if (rawSender && !name) {
+      const phoneMatchedEmployee = phones.unique(rawSender, employees);
+      if (phoneMatchedEmployee) {
+        matchedEmployee = phoneMatchedEmployee;
+        employeeConfidence = 1.0;
+        if (!name) name = phoneMatchedEmployee.name;
       }
     }
 
@@ -1141,6 +1111,8 @@ class AttendanceParser {
 
   // Central Entry Point - Splits by newlines and handles line-by-line supervisor lists
   parse(rawText, senderPhone = "", messageTimestamp = null) {
+    const grouped = hybrid.parseGroups(rawText, senderPhone, messageTimestamp, database);
+    if (grouped) return grouped;
      // Normalize dot-separated times without minutes (e.g., "9.am" -> "9am")
     let cleanedText = rawText
       .replace(/\b(\d{1,2})\s*\.\s*(am|pm)\b/gi, '$1$2')
@@ -1465,7 +1437,8 @@ class AttendanceParser {
             if (siteName) parts.push(siteName);
             if (groupTiming) parts.push(groupTiming);
             const virtualLine = parts.join(', ');
-            const res = this.parseSingleLine(virtualLine.toLowerCase(), groupDate, null, "", messageTimestamp);
+            const useSenderFallback = (rawGroups.length === 1 && names.length === 1) ? senderPhone : "";
+            const res = this.parseSingleLine(virtualLine.toLowerCase(), groupDate, null, useSenderFallback, messageTimestamp);
             res.rawSender = senderPhone;
             res.originalLineText = virtualLine;
             res.travelHours = groupTravel; // Store full STATED hours
@@ -1716,9 +1689,10 @@ class AttendanceParser {
         const finalTimeRange = reportTimeRange || "";
 
         workerNames.forEach(name => {
-          // Reconstruct virtual single-line report
+          // Reconstruct virtual single-line report (preserve sender when only 1 worker in message)
           const virtualLine = `${name}, ${finalSiteName}, ${finalTimeRange}`;
-          const res = this.parseSingleLine(virtualLine.toLowerCase(), targetDate, defaultSiteObj, "", messageTimestamp);
+          const useSenderFallback = workerNames.length === 1 ? senderPhone : "";
+          const res = this.parseSingleLine(virtualLine.toLowerCase(), targetDate, defaultSiteObj, useSenderFallback, messageTimestamp);
           res.rawSender = senderPhone;
           res.originalLineText = virtualLine;
           res.travelHours = getTravelHoursForLine(virtualLine);
@@ -1800,7 +1774,8 @@ class AttendanceParser {
         const hasRelativeOrExplicit = /\b(?:yesterday|today|tomorrow|innale|innu|nale|munninale|minnannu|\d{1,2}\/\d{1,2})\b/i.test(cleanLine);
         const targetDate = hasRelativeOrExplicit && lineDates.length > 0 ? lineDates[0] : listDefaultDate;
 
-        const res = this.parseSingleLine(cleanLine, targetDate, defaultSiteObj, "", messageTimestamp);
+        const useSenderFallback = dataLines.length === 1 ? senderPhone : "";
+        const res = this.parseSingleLine(cleanLine, targetDate, defaultSiteObj, useSenderFallback, messageTimestamp);
         res.rawSender = senderPhone;
         res.originalLineText = line;
         res.travelHours = getTravelHoursForLine(cleanLine);

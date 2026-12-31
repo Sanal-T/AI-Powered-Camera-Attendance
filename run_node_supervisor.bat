@@ -19,7 +19,7 @@ set "LOCALAPPDATA=C:\Users\New\AppData\Local"
 set "PUPPETEER_EXECUTABLE_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 :loop
-"%NODE_DIR%\node.exe" supervisor.js >> server_stdout.log 2>> server_stderr.log
+"%NODE_DIR%\node.exe" supervisor.js >> supervisor.log 2>&1
 echo. >> server_stderr.log
 echo [Supervisor Loop] Node supervisor crashed or exited. Restarting in 5 seconds... >> server_stderr.log
 ping 127.0.0.1 -n 6 >nul

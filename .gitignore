@@ -37,3 +37,9 @@ __pycache__/
 *.pyc
 /morning-recordings/
 /evening-recordings/
+
+/attendance-pg/
+/data/event_spool/
+/.pg-init.tmp
+/data/postgres-migrated
+*.log.1

@@ -62,7 +62,7 @@ document.head.appendChild(fpJs);
 function initAllFlatpickrs() {
   if (typeof flatpickr === 'undefined') return;
   document.querySelectorAll('input[type="date"]').forEach(input => {
-    if (input.classList.contains('fp-initialized')) return;
+    if (input.hasAttribute('data-native-date') || input.classList.contains('fp-initialized')) return;
     input.classList.add('fp-initialized');
     
     const val = input.value;
@@ -422,6 +422,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   let currentPage = 'dashboard';
   const path = window.location.pathname.replace(/\/$/, ''); // strip trailing slash
   if (path === '/logs' || path.endsWith('/logs.html')) currentPage = 'logs';
+  else if (path === '/whatsapp' || path.endsWith('/whatsapp.html')) currentPage = 'whatsapp';
   else if (path === '/punches' || path.endsWith('/punches.html')) currentPage = 'punches';
   else if (path === '/travel' || path.endsWith('/travel.html')) currentPage = 'travel';
   else if (path === '/profiles' || path.endsWith('/profiles.html')) currentPage = 'profiles';
@@ -452,6 +453,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const titleMap = {
       dashboard: ["Dashboard Overview", "Real-time daily wage attendance tracking"],
       logs: ["Attendance Master Log", "Analyze daily logs, apply manual adjustments, and export wage CSVs"],
+      whatsapp: ["WhatsApp Log", "Review attendance punches and resolve unmatched messages"],
       punches: ["Punches Master Registry", "Track and filter the chronological check-in and check-out punches for all employees"],
       travel: ["Travel Time Log", "Monitor daily employee travel logs, halving payouts, and monthly summary metrics"],
       profiles: ["Employee Profiles", "View comprehensive profiles, shift history, and attendance records for all employees"],
@@ -712,6 +714,7 @@ async function loadDatabaseCore() {
     
     state.employees = empRes;
     state.sites = siteRes;
+    document.dispatchEvent(new Event('directory-loaded'));
     state.settings = setRes;
 
     // Populate employee & site selection boxes in forms
@@ -777,6 +780,7 @@ function populateFilterDropdowns() {
 
 // Fetch stats and active logs
 async function refreshDashboardData() {
+  if (state.activeTab === 'whatsapp') return;
   await Promise.all([
     fetchStats(),
     loadAttendanceLogs(),
@@ -934,7 +938,8 @@ function registerSocketEvents() {
     }
     // Render visual floating toast for background CCTV matches
     if (event.status === 'recognized') {
-      showFloatingNotification(event.employeeName, event.matchConfidence || 0.8, event.eventType);
+      const conf = typeof event.confidence === 'number' ? event.confidence : (typeof event.matchConfidence === 'number' ? event.matchConfidence : 0.8);
+      showFloatingNotification(event.employeeName, conf, event.eventType);
     }
   });
   
@@ -954,6 +959,11 @@ function registerSocketEvents() {
     // Only refresh if already on the unknown tab and only silently
     if (state.activeTab === 'unknown') {
       refreshUnknownDetections();
+    }
+    const errChime = document.getElementById('sound-error');
+    if (errChime) {
+      errChime.currentTime = 0;
+      errChime.play().catch(() => {});
     }
     TransactionManager.showStatusToast("Unknown visitor detected on CCTV camera!", true);
   });
@@ -1163,6 +1173,16 @@ async function fetchPendingMessages() {
     r.forEach(msg => {
       const item = document.createElement('div');
       item.className = "pending-item";
+      if (msg.type === 'site_shift') {
+        const link = document.createElement('a');
+        link.href = '/whatsapp#pending';
+        link.className = 'btn btn-secondary';
+        link.textContent = 'Review site shift';
+        item.textContent = [msg.extractedName,msg.extractedSite,msg.reason].join(' · ') + ' ';
+        item.append(link);
+        list.append(item);
+        return;
+      }
       
       const formattedTime = new Date(msg.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -1511,6 +1531,7 @@ function matchesAttendanceStatusFilter(row, statusFilter) {
 function applyFiltersLogs() {
   const searchQuery = document.getElementById('log-search-input')?.value.toLowerCase().trim() || '';
   const statusFilter = document.getElementById('log-filter-status')?.value || '';
+  const sourceFilter = (document.getElementById('log-filter-source')?.value || '').toLowerCase();
   const siteFilter = document.getElementById('log-filter-site')?.value || '';
   
   let filtered = [...state.attendance];
@@ -1519,8 +1540,15 @@ function applyFiltersLogs() {
     filtered = filtered.filter(row => matchesAttendanceStatusFilter(row, statusFilter));
   }
   
+  if (sourceFilter) {
+    filtered = filtered.filter(row => {
+      if (String(row.source || '').toLowerCase() === sourceFilter) return true;
+      return Array.isArray(row.punches) && row.punches.some(p => p && String(p.source || '').toLowerCase() === sourceFilter);
+    });
+  }
+  
   if (siteFilter) {
-    filtered = filtered.filter(row => row.siteName === siteFilter);
+    filtered = filtered.filter(row => row.siteName === siteFilter || row.workAssignments?.some(a=>a.siteName===siteFilter) || row.punches?.some(p=>p.siteName===siteFilter));
   }
   
   if (searchQuery) {
@@ -1555,6 +1583,52 @@ function applyFiltersLogs() {
 }
 
 // Render filtered log table elements
+function showWorkday(cell, row) {
+  const details = document.createElement('details');
+  const label = document.createElement('summary');
+  label.textContent = row.siteName;
+  label.style.cursor = 'pointer';
+  details.append(label);
+  function addLine(text) {
+    const line = document.createElement('div');
+    line.style.marginBlock = '8px';
+    line.textContent = text;
+    details.append(line);
+    return line;
+  }
+  function approve(line, title, action, reportKey) {
+    const button = document.createElement('button');
+    button.className = 'btn btn-secondary btn-sm';
+    button.textContent = title;
+    button.onclick = async () => {
+      if (!confirm(title+' for '+row.employeeName+' on '+row.date+'?')) return;
+      button.disabled = true;
+      try {
+        const res = await fetch('/api/attendance/approve-workday',{method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({id:row.id,employeeId:row.employeeId,date:row.date,action,reportKey,earlyMinutes:row.earlyMinutes})});
+        const result = await res.json();
+        if (!result.success) throw Error(result.error);
+        await loadAttendanceLogs();
+      } catch (err) { alert(err.message); button.disabled = false; }
+    };
+    line.append(' ',button);
+  }
+  const format = t => new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+  for (const job of row.workAssignments) {
+    const line = addLine(job.siteName+' · '+format(job.start)+' – '+format(job.end)+' · '+job.travelHours+' h travel');
+    if (!job.siteId && !job.approvedAt) approve(line,'Approve site '+job.siteName,'site',job.reportKey);
+    else line.append(job.siteId ? ' · Registered' : ' · Approved');
+  }
+  if (row.earlyMinutes) {
+    const line = addLine(row.earlyMinutes+' min early');
+    if (!row.unapprovedEarlyMinutes) line.append(' · Approved');
+    else approve(line,'Approve early work ('+row.earlyMinutes+' min)','early');
+  }
+  if (row.paidIntervals) addLine('Paid periods · '+row.paidIntervals.map(i=>format(i.start)+' – '+format(i.end)).join(', '));
+  cell.replaceChildren(details);
+}
+
 function renderAttendanceLogsTable(r) {
   const tbody = document.getElementById('attendance-table-body');
   if (!tbody) return;
@@ -1648,7 +1722,7 @@ function renderAttendanceLogsTable(r) {
       <td><strong>${row.date}</strong></td>
       <td>
         <span class="worker-primary-name clickable" onclick="viewProfileFromRegistry('${row.employeeId}')" title="View Profile">${row.employeeName}</span>
-        ${row.messageText ? `<span class="cell-sub-desc" title="${row.messageText}">Text: ${row.messageText.substring(0, 30)}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
+        ${row.messageText ? `<span class="cell-sub-desc" title="${escapeHtml(row.messageText)}">Text: ${escapeHtml(row.messageText.substring(0, 30))}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
       </td>
       <td>${statusBadge}</td>
       <td>
@@ -1663,13 +1737,13 @@ function renderAttendanceLogsTable(r) {
                 } catch(e) {}
                 const badgeClass = p.type === 'in' ? 'badge-blue' : 'badge-purple';
                 const srcStr = p.source ? ` (${p.source})` : '';
-                return `<span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px; display: inline-flex; align-items: center;" title="${p.siteName}">${p.type.toUpperCase()} ${tStr}${srcStr}</span>`;
+                return `<span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px; display: inline-flex; align-items: center;" title="${escapeHtml(p.siteName)}">${p.type.toUpperCase()} ${tStr}${srcStr}</span>`;
               }).join('')}
             </div>
           </div>
         ` : '—'}
       </td>
-      <td>${row.siteName}</td>
+      <td>${escapeHtml(row.siteName)}${row.needsReview ? " · Review duplicate records" : ""}</td>
       <td>${inTime}</td>
       <td>${outTime}</td>
       <td><strong>${hoursDecimal} hrs</strong></td>
@@ -1687,6 +1761,7 @@ function renderAttendanceLogsTable(r) {
         </div>
       </td>
     `;
+    if (row.workAssignments?.length && !row.isManualOverride && row.status !== 'leave') showWorkday(tr.cells[4],row);
     tbody.appendChild(tr);
   });
 
@@ -1699,12 +1774,20 @@ function applyFiltersPunches() {
   const searchQuery = document.getElementById('punches-search-input')?.value.toLowerCase().trim() || '';
   const siteFilter = document.getElementById('punches-filter-site')?.value || '';
   const statusFilter = document.getElementById('punches-filter-status')?.value || '';
+  const sourceFilter = (document.getElementById('punches-filter-source')?.value || '').toLowerCase();
   const countFilter = document.getElementById('punches-filter-count')?.value || '';
   
   let filtered = [...state.attendance];
   
   if (statusFilter) {
     filtered = filtered.filter(row => matchesAttendanceStatusFilter(row, statusFilter));
+  }
+  
+  if (sourceFilter) {
+    filtered = filtered.filter(row => {
+      if (String(row.source || '').toLowerCase() === sourceFilter) return true;
+      return Array.isArray(row.punches) && row.punches.some(p => p && String(p.source || '').toLowerCase() === sourceFilter);
+    });
   }
   
   if (countFilter) {
@@ -1812,7 +1895,7 @@ function renderPunchesTable(r) {
             const srcStr = p.source ? ` [${p.source}]` : '';
             return `
               <div class="punch-item" style="display: inline-flex; align-items: center; gap: 4px; margin-bottom: 2px;">
-                <span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 3px 6px; border-radius: 4px;" title="${p.siteName}">
+                <span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 3px 6px; border-radius: 4px;" title="${escapeHtml(p.siteName)}">
                   <strong>#${idx + 1} ${p.type.toUpperCase()}:</strong> ${tStr}${srcStr}
                 </span>
                 <span style="font-size: 0.65rem; color: var(--text-tertiary);">(${p.siteName})</span>
@@ -1835,7 +1918,7 @@ function renderPunchesTable(r) {
       <td><strong>${row.date}</strong></td>
       <td>
         <span class="worker-primary-name clickable" onclick="viewProfileFromRegistry('${row.employeeId}')" title="View Profile">${row.employeeName}</span>
-        ${row.messageText ? `<span class="cell-sub-desc" title="${row.messageText}">Text: ${row.messageText.substring(0, 30)}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
+        ${row.messageText ? `<span class="cell-sub-desc" title="${escapeHtml(row.messageText)}">Text: ${escapeHtml(row.messageText.substring(0, 30))}${row.messageText.length > 30 ? '...' : ''}</span>` : ''}
       </td>
       <td>${statusBadge}</td>
       <td><strong>${firstIn}</strong></td>
@@ -2701,6 +2784,60 @@ function renderEmployeesTable() {
   applyFiltersEmployees();
 }
 
+async function exportEmployeesPDF() {
+  const btn = document.getElementById('btn-export-employees-pdf');
+  const origHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = 'Generating PDF...';
+  }
+
+  try {
+    const search = document.getElementById('emp-search-input')?.value.trim() || '';
+    const status = document.getElementById('emp-filter-status')?.value || '';
+    const mode = document.getElementById('emp-filter-mode')?.value || '';
+
+    const params = new URLSearchParams();
+    if (status) params.append('status', status);
+    if (mode) params.append('mode', mode);
+    if (search) params.append('search', search);
+
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const resp = await fetch(`/api/export/employees/pdf${qs}`);
+    if (!resp.ok) {
+      let errMsg = `Export failed (${resp.status})`;
+      try {
+        const errData = await resp.json();
+        if (errData && errData.error) errMsg = errData.error;
+      } catch (e) {}
+      throw new Error(errMsg);
+    }
+
+    const blob = await resp.blob();
+    const disposition = resp.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match ? match[1] : `Employees_List_${new Date().toISOString().split('T')[0]}.pdf`;
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    console.error('Employee PDF export failed:', err);
+    alert(`Failed to export PDF: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+
 // Workers Directory Filter Engine
 function applyFiltersEmployees() {
   const searchQuery = document.getElementById('emp-search-input')?.value.toLowerCase().trim() || '';
@@ -2866,6 +3003,7 @@ function openEmployeeModal() {
   document.getElementById('emp-designation').value = "";
   document.getElementById('emp-payment').value = "";
   document.getElementById('emp-phone').value = "";
+  if (document.getElementById('emp-include-team')) document.getElementById('emp-include-team').checked = false;
   document.getElementById('emp-passcode').value = "1234";
   document.getElementById('emp-monthly').value = "";
   document.getElementById('emp-daily').value = "";
@@ -3089,6 +3227,7 @@ function editEmployee(id) {
   document.getElementById('emp-payment').value = emp.paymentMode || "";
   document.getElementById('emp-monthly').value = emp.monthlyWage || "";
   document.getElementById('emp-phone').value = emp.phone || "";
+  if (document.getElementById('emp-include-team')) document.getElementById('emp-include-team').checked = emp.includeInTeamReports === true;
   document.getElementById('emp-passcode').value = emp.passcode || "1234";
   document.getElementById('emp-daily').value = emp.dailyRate || "";
   document.getElementById('emp-hourly').value = emp.hourlyRate || "";
@@ -3229,6 +3368,7 @@ async function handleEmployeeSubmit(e) {
     modeOfWork: document.getElementById('emp-mode').value.trim(),
     designation: document.getElementById('emp-designation').value.trim(),
     paymentMode: document.getElementById('emp-payment').value.trim(),
+    includeInTeamReports: document.getElementById('emp-include-team')?.checked,
     phone: document.getElementById('emp-phone').value.replace(/\D/g, ''),
     siteId: (state.employees.find(e => e.id === empId)?.siteId) || "",
     dailyRate: dailyRateVal !== "" ? Number(dailyRateVal) : 120.00,
@@ -5258,6 +5398,14 @@ async function loadPayrollSheet() {
         modeSelect.value = currentModeSelection;
       }
     }
+    const topModeSelect = document.getElementById('pay-filter-mode');
+    if (topModeSelect) {
+      const prevTopMode = topModeSelect.value;
+      topModeSelect.innerHTML = '<option value="">-- All Modes of Work --</option>' + modes.map(m => `<option value="${m}">${m}</option>`).join('');
+      if (prevTopMode && modes.includes(prevTopMode)) {
+        topModeSelect.value = prevTopMode;
+      }
+    }
     const companies = [...new Set(res.map(r => r.company).filter(Boolean))].sort();
     const companySelect = document.getElementById('pay-col-filter-company');
     if (companySelect) {
@@ -5298,10 +5446,39 @@ function updatePayrollTotalSum() {
   }
 }
 
+// Monthly Payroll View Mode Switcher (keeps all 27 DOM columns intact for calculations & Excel parity)
+window.setPayrollViewMode = function(mode) {
+  const table = document.getElementById('payroll-table');
+  if (!table) return;
+  const cleanMode = (mode === 'office' || mode === 'full') ? mode : 'compact';
+  table.classList.remove('payroll-view-compact', 'payroll-view-office', 'payroll-view-full');
+  table.classList.add(`payroll-view-${cleanMode}`);
+  document.querySelectorAll('.payroll-mode-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === cleanMode);
+  });
+  try { localStorage.setItem('payrollViewMode', cleanMode); } catch (_) {}
+  const footLabel = table.querySelector('tfoot tr td:first-child');
+  if (footLabel) {
+    if (cleanMode === 'compact') footLabel.colSpan = 10;
+    else if (cleanMode === 'office') footLabel.colSpan = 18;
+    else footLabel.colSpan = 24;
+  }
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+  if (document.getElementById('payroll-table')) {
+    let savedMode = 'compact';
+    try { savedMode = localStorage.getItem('payrollViewMode') || 'compact'; } catch (_) {}
+    window.setPayrollViewMode(savedMode);
+  }
+});
+
 // Monthly Payroll Filter Engine & Column-level Matching
 function applyFiltersPayroll() {
   const filterInputs = document.querySelectorAll('.payroll-col-filter');
   const activeFilters = [];
+  const topSearchVal = (document.getElementById('pay-search-input')?.value || '').toLowerCase().trim();
+  const topModeVal = (document.getElementById('pay-filter-mode')?.value || '').toLowerCase().trim();
   
   filterInputs.forEach(input => {
     const val = input.value.toLowerCase().trim();
@@ -5325,6 +5502,21 @@ function applyFiltersPayroll() {
     if (tr.cells.length === 1 && tr.cells[0].colSpan > 10) return; // ignore loading spinner row
     
     let matchesAll = true;
+    
+    if (topSearchVal) {
+      const idText = (tr.cells[1]?.textContent || '').toLowerCase();
+      const nameText = (tr.cells[2]?.textContent || '').toLowerCase();
+      const modeText = (tr.cells[0]?.textContent || '').toLowerCase();
+      if (!idText.includes(topSearchVal) && !nameText.includes(topSearchVal) && !modeText.includes(topSearchVal)) {
+        matchesAll = false;
+      }
+    }
+    if (matchesAll && topModeVal) {
+      const modeText = (tr.cells[0]?.textContent || '').toLowerCase().trim();
+      if (modeText !== topModeVal) {
+        matchesAll = false;
+      }
+    }
     
     for (const filter of activeFilters) {
       const cell = tr.cells[filter.colIdx];
@@ -5620,7 +5812,6 @@ function recalculatePayrollRow(inputEl) {
   
   updateCell('.cell-working-days', workingDays, false);
   updateCell('.cell-daily-wages', dailyRate);
-  updateCell('.cell-amount', amount);
   updateCell('.cell-ot-payout', otPayout);
   updateCell('.cell-travel-time-payout', travelTimePayout);
   updateCell('.cell-extra-days-amount', extraDaysAmount);
@@ -5701,11 +5892,12 @@ function exportPayrollExcelSheet() {
   let downloadUrl = `/api/export/payroll/excel?startDate=${startEl.value}&endDate=${endEl.value}`;
   
   // Pass active filters to customize the exported excel sheet!
-  const modeVal = document.getElementById('pay-col-filter-mode')?.value || '';
+  const modeVal = document.getElementById('pay-filter-mode')?.value || document.getElementById('pay-col-filter-mode')?.value || '';
   if (modeVal) downloadUrl += `&mode=${encodeURIComponent(modeVal)}`;
   
-  const nameInput = document.querySelector('.payroll-col-filter[data-col-idx="3"]');
-  const nameSearch = nameInput ? nameInput.value.trim() : '';
+  const topSearch = document.getElementById('pay-search-input')?.value.trim() || '';
+  const nameInput = document.querySelector('.payroll-col-filter[data-col-idx="2"]');
+  const nameSearch = topSearch || (nameInput ? nameInput.value.trim() : '');
   if (nameSearch) downloadUrl += `&search=${encodeURIComponent(nameSearch)}`;
   
   window.location.href = downloadUrl;
@@ -7631,6 +7823,74 @@ async function loadCctvCameras() {
   if (window.lucide) window.lucide.createIcons();
 }
 
+let _editingPunchZone = [];
+
+function _drawCctvZoneOverlay() {
+  const canvas = document.getElementById('cctv-zone-canvas');
+  const hint = document.getElementById('cctv-zone-hint');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (_editingPunchZone.length > 0) {
+    ctx.beginPath();
+    _editingPunchZone.forEach((pt, idx) => {
+      const x = pt[0] * canvas.width;
+      const y = pt[1] * canvas.height;
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    if (_editingPunchZone.length >= 3) {
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    _editingPunchZone.forEach((pt, idx) => {
+      const x = pt[0] * canvas.width;
+      const y = pt[1] * canvas.height;
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#10b981';
+      ctx.fillText(String(idx + 1), x + 7, y - 5);
+    });
+  }
+  if (hint) {
+    if (_editingPunchZone.length === 0) hint.textContent = 'No box drawn — camera uses legacy crossing line.';
+    else if (_editingPunchZone.length < 4) hint.textContent = `${_editingPunchZone.length}/4 corners placed — click snapshot to add corner.`;
+    else hint.textContent = 'Stand-in-Box active (4 corners saved on Save Camera).';
+  }
+}
+
+window.handleCctvZoneClick = function(ev) {
+  const canvas = document.getElementById('cctv-zone-canvas');
+  if (!canvas) return;
+  if (_editingPunchZone.length >= 4) _editingPunchZone = [];
+  const rect = canvas.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, Number(((ev.clientX - rect.left) / rect.width).toFixed(4))));
+  const ny = Math.max(0, Math.min(1, Number(((ev.clientY - rect.top) / rect.height).toFixed(4))));
+  _editingPunchZone.push([nx, ny]);
+  _drawCctvZoneOverlay();
+};
+
+window.clearCctvPunchZone = function() {
+  _editingPunchZone = [];
+  _drawCctvZoneOverlay();
+};
+
+window.refreshCctvZoneSnapshot = function() {
+  const idVal = document.getElementById('cctv-id')?.value;
+  const img = document.getElementById('cctv-zone-img');
+  if (!img) return;
+  if (idVal) {
+    img.src = `/api/cctv/snapshot/${encodeURIComponent(idVal)}?max_width=640&quality=75&t=${Date.now()}`;
+  } else {
+    img.removeAttribute('src');
+  }
+};
+
 function openAddCctvModal() {
   document.getElementById('cctv-modal-title').textContent = "Add New CCTV Camera";
   document.getElementById('cctv-id').value = '';
@@ -7639,6 +7899,13 @@ function openAddCctvModal() {
   document.getElementById('cctv-event-type').value = 'auto';
   document.getElementById('cctv-status').value = 'active';
   document.getElementById('cctv-invert-direction').checked = false;
+  if (document.getElementById('cctv-dwell-seconds')) document.getElementById('cctv-dwell-seconds').value = '1.0';
+  if (document.getElementById('cctv-require-face')) document.getElementById('cctv-require-face').checked = true;
+  if (document.getElementById('cctv-webhook-ok')) document.getElementById('cctv-webhook-ok').value = '';
+  if (document.getElementById('cctv-webhook-fail')) document.getElementById('cctv-webhook-fail').value = '';
+  _editingPunchZone = [];
+  _drawCctvZoneOverlay();
+  refreshCctvZoneSnapshot();
   
   const presetSelect = document.getElementById('cctv-preset');
   if (presetSelect) presetSelect.value = '';
@@ -7656,6 +7923,13 @@ function openEditCctvModal(cam) {
   document.getElementById('cctv-event-type').value = cam.eventType;
   document.getElementById('cctv-status').value = cam.status;
   document.getElementById('cctv-invert-direction').checked = !!cam.invertDirection;
+  if (document.getElementById('cctv-dwell-seconds')) document.getElementById('cctv-dwell-seconds').value = cam.dwellSeconds ?? 1.0;
+  if (document.getElementById('cctv-require-face')) document.getElementById('cctv-require-face').checked = cam.requireFaceFacing !== false;
+  if (document.getElementById('cctv-webhook-ok')) document.getElementById('cctv-webhook-ok').value = cam.onRecognizedUrl || '';
+  if (document.getElementById('cctv-webhook-fail')) document.getElementById('cctv-webhook-fail').value = cam.onUnknownUrl || '';
+  _editingPunchZone = Array.isArray(cam.punchZone) ? cam.punchZone.map(p => [Number(p[0]), Number(p[1])]) : [];
+  _drawCctvZoneOverlay();
+  refreshCctvZoneSnapshot();
   
   const presetSelect = document.getElementById('cctv-preset');
   if (presetSelect) presetSelect.value = '';
@@ -7730,7 +8004,12 @@ async function handleCctvSubmit(event) {
       siteId: siteVal,
       eventType: eventTypeVal,
       status: statusVal,
-      invertDirection: invertVal
+      invertDirection: invertVal,
+      punchZone: _editingPunchZone.length >= 3 ? _editingPunchZone : null,
+      dwellSeconds: Number(document.getElementById('cctv-dwell-seconds')?.value || 1.0),
+      requireFaceFacing: document.getElementById('cctv-require-face')?.checked !== false,
+      onRecognizedUrl: (document.getElementById('cctv-webhook-ok')?.value || '').trim(),
+      onUnknownUrl: (document.getElementById('cctv-webhook-fail')?.value || '').trim()
     };
 
     console.log("[CCTV Submit] Submitting camera payload to server:", camera);
@@ -8216,7 +8495,7 @@ async function loadWeldersWeeklyReport() {
     let totalDetailedNetPayable = 0;
     payDetailedBody.innerHTML = '';
     reportData.forEach(w => {
-      totalDetailedNetPayable += w.totalWeeklyEarnings;
+      totalDetailedNetPayable += w.netPayable ?? w.totalWeeklyEarnings;
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><strong>${w.modeOfWork || "—"}</strong></td>
@@ -8242,8 +8521,8 @@ async function loadWeldersWeeklyReport() {
         <td>—</td>
         <td>—</td>
         <td>₹${Number(w.totalWeeklyEarnings).toFixed(2)}</td>
-        <td>₹0.00</td>
-        <td style="font-weight: 700; color: var(--color-success);">₹${Number(w.totalWeeklyEarnings).toFixed(2)}</td>
+        <td>₹${Number(w.advancePaid ?? 0).toFixed(2)}</td>
+        <td style="font-weight: 700; color: var(--color-success);">₹${Number(w.netPayable ?? w.totalWeeklyEarnings).toFixed(2)}</td>
         <td><strong>${w.company || "—"}</strong></td>
       `;
       payDetailedBody.appendChild(tr);
@@ -9227,6 +9506,3 @@ window.propagateCustomShiftTime = function(inputEl) {
     }
   });
 };
-
-
-

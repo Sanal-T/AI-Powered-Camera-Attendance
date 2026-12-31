@@ -1,3 +1,4 @@
+const phones = require('./public/phone-match');
 const { EventEmitter } = require('events');
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const QRCode = require('qrcode');
@@ -504,7 +505,7 @@ class WhatsAppManager extends EventEmitter {
     
     let senderPhone = rawSenderJid.split('@')[0].replace(/\D/g, '');
     
-    if (this.lidToPhoneMap[senderPhone]) {
+    if (rawSenderJid.endsWith('@lid') && this.lidToPhoneMap[senderPhone] && this.lidToPhoneMap[senderPhone] !== senderPhone) {
       return this.lidToPhoneMap[senderPhone].split('@')[0].replace(/\D/g, '');
     }
 
@@ -517,6 +518,7 @@ class WhatsAppManager extends EventEmitter {
           const mappings = await this.client.getContactLidAndPhone([rawSenderJid]);
           if (mappings && mappings.length > 0 && mappings[0].pn) {
             const cleanPn = mappings[0].pn.split('@')[0].replace(/\D/g, '');
+            if (cleanPn === senderPhone || !phones.key(cleanPn)) return rawSenderJid;
             console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${cleanPn} via getContactLidAndPhone`);
             this.lidToPhoneMap[senderPhone] = cleanPn;
             this.saveLidMappingCache();
@@ -532,6 +534,7 @@ class WhatsAppManager extends EventEmitter {
           const contact = await message.getContact();
           if (contact && contact.number) {
             const cleanPn = contact.number.split('@')[0].replace(/\D/g, '');
+            if (cleanPn === senderPhone || !phones.key(cleanPn)) return rawSenderJid;
             console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${cleanPn} via contact.number`);
             this.lidToPhoneMap[senderPhone] = cleanPn;
             this.saveLidMappingCache();
@@ -550,6 +553,7 @@ class WhatsAppManager extends EventEmitter {
           const match = members.find(m => m.id === senderPhone && m.resolvedPhone);
           if (match) {
             const cleanPn = match.resolvedPhone.replace(/\D/g, '');
+            if (cleanPn === senderPhone || !phones.key(cleanPn)) return rawSenderJid;
             console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${cleanPn} via group_members.json fallback`);
             this.lidToPhoneMap[senderPhone] = cleanPn;
             this.saveLidMappingCache();
@@ -560,19 +564,8 @@ class WhatsAppManager extends EventEmitter {
         console.warn("[LID Resolver] group_members.json fallback failed:", fileErr.message);
       }
 
-      // Strategy 3: Try to match against employee phones in the database directly
-      try {
-        const db = database.read();
-        const matchedEmp = (db.employees || []).find(e => e.phone && e.phone.replace(/\D/g, '') === senderPhone);
-        if (matchedEmp) {
-          console.log(`[LID Resolver] Resolved JID ${rawSenderJid} -> ${senderPhone} via employee DB phone match (${matchedEmp.name})`);
-          this.lidToPhoneMap[senderPhone] = senderPhone;
-          this.saveLidMappingCache();
-          return senderPhone;
-        }
-      } catch (dbErr) {
-        console.warn("[LID Resolver] DB employee match fallback failed:", dbErr.message);
-      }
+      // Unresolved WhatsApp IDs are not phone numbers.
+      return rawSenderJid;
     }
     
     return senderPhone;
@@ -685,6 +678,13 @@ class WhatsAppManager extends EventEmitter {
         // Get clean phone number of sender, resolving LID if necessary
         const rawSenderJid = message.author || message.from;
         const senderPhone = await this.resolveSenderPhone(rawSenderJid, message, skipSlowLookup);
+        let senderNameHint = '';
+        if (!skipSlowLookup) {
+          try {
+            const c = await message.getContact();
+            if (c) senderNameHint = c.pushname || c.name || c.shortName || '';
+          } catch (e) {}
+        }
 
         // Emit a lightweight raw message event for real-time UI feed only for the configured group
         try {
@@ -693,6 +693,8 @@ class WhatsAppManager extends EventEmitter {
             groupId,
             groupName,
             sender: senderPhone,
+            senderJid: rawSenderJid,
+            senderNameHint,
             messageText: message.body,
             timestamp: msgTimestampISO
           });
@@ -703,41 +705,9 @@ class WhatsAppManager extends EventEmitter {
         console.log(`Processing group message from ${rawSenderJid} (resolved PN: ${senderPhone}): "${message.body || ''}"`);
         
         if (isPhoto) {
-          console.log(`[Selfie Verifier] Media check-in received from +${senderPhone}`);
-          try {
-            const media = await message.downloadMedia();
-            if (media && media.mimetype && media.mimetype.startsWith('image/')) {
-              const selfieRecord = await database.verifyAndSaveSelfie(
-                message.id._serialized,
-                senderPhone,
-                message.body || '', // Caption is contained in message.body
-                media.data, // Base64 content
-                media.mimetype,
-                msgTimestampISO
-              );
-              
-              console.log(`[Selfie Verifier] Media parsed. Status: ${selfieRecord.status}`);
-              this.emit('selfie_received', selfieRecord);
-            }
-          } catch (err) {
-            console.error("[Selfie Verifier] Failed to process media attachment:", err.message);
-          }
+          console.log(`[WhatsApp] Photo message from +${senderPhone} ignored (Selfie Verification retired).`);
         } else if (isLocation) {
-          console.log(`[Location Parser] Location pin received from +${senderPhone}: Lat: ${message.location.latitude}, Lon: ${message.location.longitude}`);
-          try {
-            const updatedSelfie = await database.applyLocationPinToRecentSelfie(
-              senderPhone,
-              message.location.latitude,
-              message.location.longitude,
-              msgTimestampISO
-            );
-            if (updatedSelfie) {
-              console.log(`[Location Parser] Successfully attached GPS coordinates to recent selfie. Status: ${updatedSelfie.status}`);
-              this.emit('selfie_updated', updatedSelfie);
-            }
-          } catch (err) {
-            console.error("[Location Parser] Failed to process location message:", err.message);
-          }
+          console.log(`[WhatsApp] Location pin from +${senderPhone} ignored (Selfie Verification retired).`);
         } else {
           // Standard Text Message Parsing
           let messageText = message.body;
@@ -749,7 +719,7 @@ class WhatsAppManager extends EventEmitter {
               if (quotedMsg && quotedMsg.body) {
                 const quotedRawSenderJid = quotedMsg.author || quotedMsg.from;
                 const quotedSenderPhone = await this.resolveSenderPhone(quotedRawSenderJid, quotedMsg, true);
-                if (quotedSenderPhone === senderPhone) {
+                if (phones.same(quotedSenderPhone, senderPhone)) {
                   console.log(`[Message Processor] Found quoted message from same sender +${senderPhone}. Quoted body: "${quotedMsg.body}", Current body: "${message.body}"`);
                   
                   const timeRegex = /\b\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)?\b/i;
@@ -772,13 +742,36 @@ class WhatsAppManager extends EventEmitter {
           }
 
           const parseResult = parser.parse(messageText, senderPhone, targetTimestampISO);
+          if (parseResult && typeof parseResult === 'object') {
+            parseResult.senderJid = rawSenderJid;
+            parseResult.senderNameHint = senderNameHint;
+            if (Array.isArray(parseResult.items)) {
+              parseResult.items.forEach(item => {
+                if (item && typeof item === 'object') {
+                  item.senderJid = rawSenderJid;
+                  item.senderNameHint = senderNameHint;
+                }
+              });
+            }
+          }
           
           // Store/update log in database
           const loggedRecord = database.recordFromWhatsApp(parseResult, messageText, targetTimestampISO);
+
+          // Optional reaction feedback when enabled in Settings (disabled by default to avoid group noise)
+          try {
+            const settings = database.getSettings();
+            if (settings && settings.whatsappAutoReact && typeof message.react === 'function') {
+              const isOk = parseResult && (parseResult.isSuccess || (Array.isArray(parseResult.items) && parseResult.items.every(i => i.isSuccess)));
+              await message.react(isOk ? '✅' : '❓');
+            }
+          } catch (reactErr) {}
           
           // Emit WebSocket notification to refresh UI
           this.emit('message_received', {
             sender: senderPhone,
+            senderJid: rawSenderJid,
+            senderNameHint,
             groupId,
             groupName,
             messageText: messageText,
@@ -1286,14 +1279,7 @@ class WhatsAppManager extends EventEmitter {
     }
 
     const employees = database.getEmployees();
-    // Clean registered employee phone numbers for matching
-    const registeredPhones = new Set(
-      employees
-        .map(e => e.phone ? e.phone.replace(/\D/g, '') : null)
-        .filter(Boolean)
-    );
 
-    console.log(`[Refresh Engine] Scanned employee registry. Found ${registeredPhones.size} active phone numbers.`);
 
     let totalCleared = 0;
 
@@ -1354,7 +1340,7 @@ class WhatsAppManager extends EventEmitter {
 
             const senderPhone = await this.resolveSenderPhone(rawSenderJid, msg, true);
 
-            if (registeredPhones.has(senderPhone)) {
+            if (phones.unique(senderPhone, employees, rawSenderJid)) {
               msgIdsToClear.push(msg.id._serialized);
               matchedMessages.push({
                 id: msg.id._serialized,

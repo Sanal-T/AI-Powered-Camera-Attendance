@@ -29,13 +29,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Ensure Python process runs at BELOW_NORMAL priority so typing, keyboard, and Windows UI stay 100% fluid
+# Run at NORMAL priority for reliable multi-camera face recognition latency
 try:
     import psutil
     _cur_p = psutil.Process()
-    _cur_p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-    logger.info("[Optimizer] Set process priority to BELOW_NORMAL (typing and UI protected).")
-except Exception as _e:
+    _cur_p.nice(psutil.NORMAL_PRIORITY_CLASS)
+    logger.info("[Optimizer] Set process priority to NORMAL for reliable attendance processing.")
+except Exception:
     pass
 
 # Initialize model
@@ -108,7 +108,10 @@ def _restore_cameras():
                         node_server,
                         cfg.get('invert_direction', False),
                         cfg.get('y_line_percent'),
-                        cfg.get('ignore_roi')
+                        cfg.get('ignore_roi'),
+                        cfg.get('punch_zone'),
+                        cfg.get('dwell_seconds', 1.0),
+                        cfg.get('require_face_facing', True)
                     )
                     logger.info(f"[Auto-Restore] Restarted camera: {cfg['name']}")
                 except Exception as ex:
@@ -393,6 +396,9 @@ def cctv_start():
         
         y_line_percent = data.get('y_line_percent') if isinstance(data, dict) else None
         ignore_roi = data.get('ignore_roi') if isinstance(data, dict) else None
+        punch_zone = data.get('punch_zone') if isinstance(data, dict) else None
+        dwell_seconds = float(data.get('dwell_seconds', 1.0)) if isinstance(data, dict) else 1.0
+        require_face_facing = bool(data.get('require_face_facing', True)) if isinstance(data, dict) else True
 
         # Persist config so we can restore after restart
         _save_camera_config(camera_id, {
@@ -400,12 +406,17 @@ def cctv_start():
             'event_type': event_type, 'threshold': threshold,
             'invert_direction': invert_direction,
             'y_line_percent': y_line_percent,
-            'ignore_roi': ignore_roi
+            'ignore_roi': ignore_roi,
+            'punch_zone': punch_zone,
+            'dwell_seconds': dwell_seconds,
+            'require_face_facing': require_face_facing
         })
 
         import cctv_processor
         success = cctv_processor.start_cctv_thread(
-            camera_id, name, source, site_name, event_type, threshold, node_server, invert_direction, y_line_percent, ignore_roi
+            camera_id, name, source, site_name, event_type, threshold, node_server,
+            invert_direction, y_line_percent, ignore_roi,
+            punch_zone, dwell_seconds, require_face_facing
         )
         
         return jsonify({'success': success, 'message': f'CCTV thread started for camera {name}'})
@@ -665,6 +676,21 @@ if __name__ == '__main__':
     parser.add_argument('--supervised', action='store_true', help='Recover from a stalled pipeline via an external supervisor')
     args = parser.parse_args()
 
+    def _serve_http():
+        try:
+            from waitress import serve
+            logger.info("Starting production Waitress WSGI server on http://0.0.0.0:5000 (threads=8)")
+            serve(app, host='0.0.0.0', port=5000, threads=8, channel_timeout=30)
+        except Exception as wsgi_err:
+            logger.warning(f"Waitress unavailable ({wsgi_err}); falling back to threaded Flask.")
+            app.run(
+                host='0.0.0.0',
+                port=5000,
+                debug=False,
+                use_reloader=False,
+                threaded=True
+            )
+
     logger.info("Initializing Face Recognition Service...")
     init_model()
 
@@ -686,29 +712,12 @@ if __name__ == '__main__':
         )
         save_cb()
         logger.info(f"Training complete. Saved embeddings for {len(embeddings)} employees to {args.save}")
-
         if args.serve:
-            logger.info("Starting Flask API server on http://localhost:5000")
-            app.run(
-                host='0.0.0.0',
-                port=5000,
-                debug=False,
-                use_reloader=False,
-                threaded=True  # Allow concurrent requests from multiple camera threads
-            )
-        else:
-            logger.info("Exiting after training.")
+            _serve_http()
         raise SystemExit(0)
 
-    logger.info("Starting Flask API server on http://localhost:5000")
     # Auto-restore cameras that were running before any restart
     _restore_cameras()
     if args.supervised:
         threading.Thread(target=_watch_attendance_pipeline, daemon=True).start()
-    app.run(
-        host='0.0.0.0',
-        port=5000,
-        debug=False,
-        use_reloader=False,
-        threaded=True  # Allow concurrent requests from multiple camera threads
-    )
+    _serve_http()

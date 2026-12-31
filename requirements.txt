@@ -8,3 +8,5 @@ flask>=3.0.0
 requests>=2.31.0
 imageio-ffmpeg>=0.5
 psutil>=5.9
+
+waitress>=3.0.2

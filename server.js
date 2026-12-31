@@ -1,7 +1,10 @@
+const phones = require('./public/phone-match');
 require('dotenv').config();
-const { execSync } = require('child_process');
+const { execSync, execFile } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 // Synchonous process cleanup for production-grade reliability
 try {
@@ -149,7 +152,7 @@ function addToRecentMessages(type, data) {
   if (type === 'parsed') {
     // Attempt to locate and upgrade the corresponding raw message in the cache
     const existing = recentMessages.find(m => 
-      m.sender === data.sender && 
+      phones.same(m.sender, data.sender) &&
       m.timestamp === data.timestamp &&
       m.messageText === data.messageText
     );
@@ -169,7 +172,7 @@ function addToRecentMessages(type, data) {
   
   // Prevent duplicate raw insertions
   const isDuplicateRaw = type === 'raw' && recentMessages.some(m =>
-    m.sender === data.sender &&
+    phones.same(m.sender, data.sender) &&
     m.timestamp === data.timestamp &&
     m.messageText === data.messageText
   );
@@ -381,6 +384,7 @@ app.post('/api/admin/logout', (req, res) => {
 
 // Serve static files with long cache for immutable assets (JS libs, icons, images)
 // These files don't change between requests so browsers should cache them aggressively.
+app.get(['/checkin.html','/selfies.html'], (req,res) => res.sendStatus(410));
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: '7d',              // Cache static assets for 7 days
   etag: true,               // Enable ETag for validation
@@ -870,177 +874,7 @@ app.post('/api/employee/update-profile', requireEmployeeAuth, (req, res) => {
 });
 
 // Employee Check-In Endpoint
-app.post('/api/employee/checkin', requireEmployeeAuth, (req, res) => {
-  try {
-    const { imageBase64, latitude, longitude } = req.body;
-    if (!imageBase64) {
-      return res.status(400).json({ error: "Selfie photo is required." });
-    }
-    
-    const db = database.read();
-    const employee = db.employees.find(e => e && e.id === req.employeeId);
-    if (!employee) {
-      return res.status(404).json({ error: "Employee not found." });
-    }
-    
-    const now = new Date();
-    const timestamp = now.toISOString();
-    const eventDate = getLocalDateString(now);
-    
-    // Check if already checked in / out today
-    const existingAttendance = (db.attendance || []).find(
-      a => a.employeeId === employee.id && a.date === eventDate
-    );
-    
-    const localHour = now.getHours();
-    const isLunchHour = (localHour === 13);
-    
-    // Calculate if late check-in
-    const { shiftStart } = database.getEmployeeShiftForDate(employee, eventDate);
-    const [sh, sm] = (shiftStart || "09:00").split(':').map(Number);
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-    const shiftStartMinutes = sh * 60 + sm;
-    const isScanLateTime = nowMinutes > shiftStartMinutes;
-    
-    const isLateCheckInPendingScan = existingAttendance && existingAttendance.status === 'late' && !existingAttendance.scannedCheckIn;
-    const isLateCheckIn = isLateCheckInPendingScan || ((!existingAttendance || existingAttendance.status === 'absent') && isScanLateTime);
-    
-    let eventType = 'entry';
-    const attendanceEntry = {
-      employeeId: employee.id,
-      employeeName: employee.name,
-      date: eventDate,
-      siteName: 'Mobile Scan',
-      facialRecognitionMatch: true, // Native face tracking done locally
-      matchConfidence: 1.0,
-      latitude: latitude ? Number(latitude) : undefined,
-      longitude: longitude ? Number(longitude) : undefined,
-      verificationMethod: 'Mobile Face Detection',
-      notes: 'Face detected locally'
-    };
-    
-    if (existingAttendance) {
-      attendanceEntry.id = existingAttendance.id;
-      attendanceEntry.checkIn = existingAttendance.checkIn;
-      attendanceEntry.checkOut = existingAttendance.checkOut || null;
-      attendanceEntry.lunchOut = existingAttendance.lunchOut || null;
-      attendanceEntry.lunchIn = existingAttendance.lunchIn || null;
-      attendanceEntry.travelHours = existingAttendance.travelHours || 0.0;
-      attendanceEntry.notes = existingAttendance.notes || "";
-      attendanceEntry.status = existingAttendance.status;
-      attendanceEntry.isLate = existingAttendance.isLate || isLateCheckIn;
-      attendanceEntry.isHospitalCase = existingAttendance.isHospitalCase;
-      attendanceEntry.hospitalHours = existingAttendance.hospitalHours;
-      attendanceEntry.scannedCheckIn = existingAttendance.scannedCheckIn;
-    }
-    
-    if (existingAttendance && existingAttendance.checkIn && existingAttendance.status !== 'absent' && !isLateCheckInPendingScan) {
-      if (existingAttendance.status === 'completed' || existingAttendance.status === 'leave') {
-        return res.status(400).json({ error: "Attendance already completed or marked leave for today." });
-      }
-      
-      let lastEventTime = new Date(existingAttendance.checkIn);
-      if (existingAttendance.lunchIn) {
-        lastEventTime = new Date(existingAttendance.lunchIn);
-      } else if (existingAttendance.lunchOut) {
-        lastEventTime = new Date(existingAttendance.lunchOut);
-      }
-      
-      const diffSeconds = (now - lastEventTime) / 1000;
-      if (diffSeconds < 30) {
-        return res.status(400).json({ error: "Duplicate scan. Please wait 30 seconds." });
-      }
-      
-      if (existingAttendance.lunchOut && existingAttendance.lunchIn) {
-        eventType = 'exit';
-        attendanceEntry.checkOut = timestamp;
-      } else if (existingAttendance.lunchOut && !existingAttendance.lunchIn) {
-        eventType = 'lunch-in';
-        attendanceEntry.lunchIn = timestamp;
-      } else if (!existingAttendance.lunchOut && isLunchHour) {
-        eventType = 'lunch-out';
-        attendanceEntry.lunchOut = timestamp;
-      } else {
-        eventType = 'exit';
-        attendanceEntry.checkOut = timestamp;
-      }
-    } else {
-      eventType = 'entry';
-      attendanceEntry.checkIn = timestamp;
-      if (isLateCheckIn) {
-        attendanceEntry.isLate = true;
-        attendanceEntry.scannedCheckIn = true;
-        attendanceEntry.status = "Late Check-in";
-      }
-    }
-    
-    // Geofencing verification
-    let siteName = 'Mobile Scan';
-    let distance = null;
-    let closestSite = null;
-    
-    if (latitude && longitude && db.sites && db.sites.length > 0) {
-      let minDistance = Infinity;
-      db.sites.forEach(site => {
-        if (site.latitude && site.longitude) {
-          const dist = database.getHaversineDistance(latitude, longitude, site.latitude, site.longitude);
-          if (dist < minDistance) {
-            minDistance = dist;
-            closestSite = site;
-          }
-        }
-      });
-      
-      if (closestSite) {
-        distance = minDistance;
-        if (minDistance <= 200) {
-          siteName = closestSite.name;
-        } else {
-          siteName = `Off-Site (${closestSite.name})`;
-        }
-      }
-    }
-    
-    attendanceEntry.siteName = siteName;
-    if (distance !== null && distance > 200) {
-      attendanceEntry.notes = `[FLAGGED LOCATION] Off-Site Scan (${Math.round(distance)}m) ${attendanceEntry.notes}`;
-    }
-    
-    // Save camera event
-    const cleanBase64 = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '');
-    const savedEvent = database.saveCameraEvent({
-      employeeId: employee.id,
-      employeeName: employee.name,
-      eventType: eventType,
-      siteName: siteName,
-      timestamp: timestamp,
-      date: eventDate,
-      imageBase64: cleanBase64,
-      imageFilename: 'mobile_selfie.jpg',
-      isConfidence: true,
-      matchConfidence: 1.0,
-      latitude: latitude ? Number(latitude) : null,
-      longitude: longitude ? Number(longitude) : null,
-      status: "approved"
-    });
-    
-    // Update or add attendance record
-    database.saveAttendance(attendanceEntry);
-    
-    // Notify dashboard clients
-    io.emit('attendance_updated');
-    io.emit('stats_updated');
-    io.emit('new_camera_event', savedEvent);
-    
-    res.json({
-      success: true,
-      status: eventType === 'entry' ? 'checked-in' : (eventType === 'exit' ? 'completed' : eventType),
-      message: `Selfie Attendance accepted (${eventType === 'entry' ? 'Checked In' : (eventType === 'exit' ? 'Checked Out' : eventType)})`
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+app.post('/api/employee/checkin', (req,res) => res.sendStatus(410));
 
 // --- Express REST API Routes ---
 
@@ -1873,9 +1707,60 @@ app.get('/api/travel', (req, res) => {
   }
 });
 
+// Local runtime state endpoint for Python CCTV processor (replaces concurrent data.json reads)
+app.get('/api/cctv/runtime-state', (req, res) => {
+  const remote = req.socket?.remoteAddress || '';
+  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!isLoopback) {
+    return res.status(403).json({ error: 'Loopback only' });
+  }
+  const db = database.read();
+  const today = getLocalDateString();
+  const states = {};
+  (db.attendance || []).forEach(a => {
+    if (!a || a.date !== today || !a.employeeId) return;
+    if (a.workAssignments?.length && !a.isManualOverride) {
+      const gate = a.punches?.filter(p => p.source === 'CCTV').at(-1);
+      if (gate) states[a.employeeId] = gate.type;
+      return;
+    }
+    if (a.status === 'checked-in' || a.status === 'late' || a.status === 'Late Check-in') states[a.employeeId] = 'in';
+    else if (a.status === 'out-for-lunch') states[a.employeeId] = 'lunch';
+    else if (a.status === 'completed' || a.status === 'Early Check-out') states[a.employeeId] = 'out';
+  });
+  res.json({
+    date: today,
+    employees: (db.employees || []).filter(e => e && e.status !== 'inactive').map(e => ({ id: e.id, name: e.name, userId: e.userId })),
+    hybridAttendance: true,
+    phoneMatchDigits: 10,
+    attendanceStates: states
+  });
+});
+
+// Indexed source-filtered punches endpoint (powers dedicated WhatsApp Log tab)
+app.get('/api/punches/by-source', (req, res) => {
+  try {
+    const { source, startDate, endDate, search, limit } = req.query;
+    const rows = database.getPunchesBySource(source || '', { startDate, endDate, search, limit });
+    res.json({ items: rows, total: rows.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Attendance Management
 app.get('/api/attendance', (req, res) => {
-  const { date, startDate, endDate, onlyTravel } = req.query;
+  const { date, startDate, endDate, onlyTravel, source } = req.query;
+  
+  const filterBySource = (rows) => {
+    if (!source) return rows;
+    const target = String(source).toLowerCase();
+    return rows.filter(r => {
+      if (!r) return false;
+      if (String(r.source || '').toLowerCase() === target) return true;
+      return Array.isArray(r.punches) && r.punches.some(p => p && String(p.source || '').toLowerCase() === target);
+    });
+  };
   
   if (startDate && endDate) {
     if (onlyTravel === 'true') {
@@ -1888,22 +1773,35 @@ app.get('/api/attendance', (req, res) => {
           const d = new Date(log.date);
           return d >= start && d <= end;
         });
-        return res.json(filtered);
+        return res.json(filterBySource(filtered));
       } catch (err) {
         return res.status(500).json({ error: err.message });
       }
     }
-    return res.json(database.getAttendanceForRange(startDate, endDate));
+    return res.json(filterBySource(database.getAttendanceForRange(startDate, endDate)));
   }
   
   const targetDate = date || getLocalDateString();
-  res.json(database.getAttendanceForDate(targetDate));
+  res.json(filterBySource(database.getAttendanceForDate(targetDate)));
+});
+
+app.post('/api/attendance/approve-workday', (req,res) => {
+  if (database.isBatching) return res.status(409).json({error:'Attendance update in progress. Retry shortly.'});
+  try {
+    const record = database.approveWorkday(req.body);
+    io.emit('attendance_updated',record);
+    res.json({success:true});
+  } catch (err) {
+    res.status(409).json({error:err.message});
+  }
 });
 
 // Save or manual edit attendance log
 app.post('/api/attendance/save', (req, res) => {
   try {
-    const record = database.saveAttendance(req.body);
+    const input = {...req.body};
+    for (const key of ['workAssignments','paidIntervals','priorTravelHours','earlyApprovedFrom','earlyApprovedAt']) delete input[key];
+    const record = database.saveAttendance(input);
     io.emit('attendance_updated', record);
     res.json(record);
   } catch (err) {
@@ -2148,8 +2046,7 @@ app.post('/api/attendance/import-biometric', async (req, res) => {
         importedRecords
       });
     } catch (dbErr) {
-      database.isBatching = false;
-      database.batchDb = null;
+      database.rollbackTransaction();
       throw dbErr;
     }
   } catch (err) {
@@ -2553,6 +2450,29 @@ app.get('/api/face/health', async (req, res) => {
 
 // (CCTV stream and snapshot proxy routes are defined cleanly below with close-abort handling)
 
+// Non-blocking outbound webhook for gate LED/buzzer feedback (ESP32 / Shelly / relay)
+function triggerGateFeedbackWebhook(cameraId, status, payload = {}) {
+  try {
+    const cam = (database.getCctvCameras() || []).find(c => c && (c.id === cameraId || (payload.cameraName && c.name === payload.cameraName)));
+    if (!cam) return;
+    const url = status === 'recognized' ? cam.onRecognizedUrl : cam.onUnknownUrl;
+    if (!url || !/^https?:\/\//i.test(String(url))) return;
+    fetch(String(url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status,
+        cameraId: cam.id,
+        cameraName: cam.name,
+        eventType: payload.eventType || cam.eventType || 'entry',
+        employeeName: payload.employeeName || '',
+        timestamp: new Date().toISOString()
+      }),
+      signal: AbortSignal.timeout(1500)
+    }).catch(err => console.warn(`[Gate Webhook] ${cam.name} (${status}) failed:`, err.message));
+  } catch (e) {}
+}
+
 // Resolve face ID (folder name) to employee database record
 function resolveEmployeeFromFaceId(faceId, employees) {
   if (!faceId || !employees) return null;
@@ -2565,10 +2485,12 @@ function resolveEmployeeFromFaceId(faceId, employees) {
   // 2. Custom mapping overrides for known anomalies
   const customFaceMappings = {
     "akash_rana": "emp_2058",       // Akash Rana
-    "alex_gigi": "emp_2087",        // Alex Gigi
     "anandhu_sunil": "emp_2029",   // Anandhu Sunil
-    "james_t_m": "emp_2038",        // James Tm
+    "anish_kumar_mk": "emp_1796116985275", // Anish Kumar Mk
     "prasanth_em": "emp_2025",      // Prasanth E.M
+    "ramees": "emp_1795696925228",  // Ramees A
+    "ramees_a": "emp_1795696925228", // Ramees A
+    "remees": "emp_1795696925228",  // Ramees A (legacy embedding typo)
     "ratheesh_ks": "emp_2048",      // Ratheesh K S
     "pratheesh_ks": "emp_1002",     // Pratheesh K S
     "pratheesh_k_s": "emp_1002",    // Pratheesh K S
@@ -2612,6 +2534,7 @@ function resolveEmployeeFromFaceId(faceId, employees) {
 app.post('/api/face/recognize', async (req, res) => {
   try {
     const { imageBase64, threshold, latitude, longitude, employeeId, createException } = req.body;
+    if (employeeId || createException) return res.sendStatus(410);
     
     if (!imageBase64) {
       return res.status(400).json({ success: false, status: "rejected", message: 'imageBase64 required' });
@@ -3478,7 +3401,13 @@ app.post('/api/cctv', async (req, res) => {
             source: savedCamera.source,
             site_name: siteName,
             event_type: savedCamera.eventType,
-            threshold: savedCamera.threshold || 0.36
+            threshold: savedCamera.threshold || 0.42,
+            invert_direction: Boolean(savedCamera.invertDirection),
+            y_line_percent: savedCamera.yLinePercent ?? null,
+            ignore_roi: savedCamera.ignoreRoi || null,
+            punch_zone: savedCamera.punchZone || null,
+            dwell_seconds: savedCamera.dwellSeconds ?? 1.0,
+            require_face_facing: savedCamera.requireFaceFacing !== false
           })
         });
       } catch (err) {
@@ -3610,14 +3539,15 @@ app.post('/api/face/cctv-event', async (req, res) => {
     
     const db = database.read();
     
+    if (database.isBatching) return res.sendStatus(503);
     const deliveryId = req.body.deliveryId;
     if (deliveryId && !/^[0-9a-f]{32}$/.test(deliveryId)) {
       return res.status(400).json({ error: 'Invalid delivery ID' });
     }
     const eventId = deliveryId ? `cctv_log_${deliveryId}` : undefined;
     if (eventId) {
-      const events = employee_id === 'unknown' ? db.unknownDetections : db.cameraEvents;
-      if (events?.some(event => event.id === eventId)) {
+      const events = [...(db.unknownDetections || []), ...(db.cameraEvents || [])];
+      if (events.some(event => event.id === eventId) || database.pg.request('received', deliveryId)) {
         return res.json({ success: true, status: 'already_received' });
       }
     }
@@ -3657,6 +3587,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
 
       const saved = database.saveUnknownDetection(unknownEvent);
       io.emit('unknown_detection_updated', saved);
+      triggerGateFeedbackWebhook(camera_id, 'unknown', { cameraName: camera_name, eventType: event_type });
       return res.json({ success: true, status: 'unknown_logged', detection: saved });
     }
 
@@ -3664,8 +3595,23 @@ app.post('/api/face/cctv-event', async (req, res) => {
     let employee = resolveEmployeeFromFaceId(employee_id, db.employees || []);
     
     if (!employee) {
-      console.warn(`[CCTV Event] Match "${employee_id}" not found in database.`);
-      return res.status(404).json({ error: 'Employee not found.' });
+      console.warn(`[CCTV Event] Match "${employee_id}" not mapped to active employee — recording as unknown.`);
+      const unmappedEvent = {
+        id: eventId,
+        eventType: event_type === 'entry' || event_type === 'exit' ? event_type : undefined,
+        cameraId: camera_id || '',
+        cameraName: camera_name || 'CCTV Camera',
+        siteName: site_name || 'Office',
+        timestamp: new Date(req.body.timestamp || Date.now()).toISOString(),
+        confidence: confidence || 0.0,
+        imageBase64: image_base64,
+        rawFaceUrl: '',
+        videoUrl: video_url || '',
+        unmappedFaceId: employee_id
+      };
+      const saved = database.saveUnknownDetection(unmappedEvent);
+      io.emit('unknown_detection_updated', saved);
+      return res.json({ success: true, status: 'unmapped_logged_as_unknown', detection: saved });
     }
     
     const now = req.body.timestamp ? new Date(req.body.timestamp) : new Date();
@@ -3751,8 +3697,9 @@ app.post('/api/face/cctv-event', async (req, res) => {
     const newPunchType = resolvedEventType === 'entry' ? 'in' : 'out';
 
     // Do not mark check-in again if the employee is already checked in; allow check-in if already checked out
-    const lastExistingPunch = punches.length > 0 ? punches[punches.length - 1] : null;
-    const existingCheckOutMs = existingAttendance && existingAttendance.checkOut ? new Date(existingAttendance.checkOut).getTime() : 0;
+    const gatePunches = existingAttendance?.workAssignments?.length ? punches.filter(p=>p.source === 'CCTV') : punches;
+    const lastExistingPunch = gatePunches.at(-1);
+    const existingCheckOutMs = !existingAttendance?.workAssignments?.length && existingAttendance && existingAttendance.checkOut ? new Date(existingAttendance.checkOut).getTime() : 0;
     const lastPunchIsClosedByCheckOut = Boolean(
       lastExistingPunch && existingCheckOutMs > 0 && existingCheckOutMs >= new Date(lastExistingPunch.time).getTime()
     );
@@ -3773,7 +3720,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
       existingAttendance.status !== 'leave' &&
       (
         (lastExistingPunch && (lastExistingPunch.type === 'out' || lastPunchIsClosedByCheckOut)) ||
-        (!lastExistingPunch && existingAttendance.checkOut)
+        (!existingAttendance.workAssignments?.length && !lastExistingPunch && existingAttendance.checkOut)
       )
     );
     if (newPunchType === 'in' && isCurrentlyCheckedIn) {
@@ -3797,11 +3744,15 @@ app.post('/api/face/cctv-event', async (req, res) => {
     if (newPunchType === 'out' && existingAttendance?.autoCheckedOut) {
       punches = punches.filter(p => !isAutoCheckout(p));
     }
-    // Add the new punch
+    // Add the new punch (preserve camera metadata + per-punch confidence)
     punches.push({
       time: timestamp,
       type: newPunchType,
       siteName: site_name || camera_name || 'CCTV Camera',
+      cameraId: camera_id || '',
+      cameraName: camera_name || '',
+      confidence: typeof confidence === 'number' ? Number(confidence.toFixed(4)) : null,
+      deliveryId: deliveryId || '',
       messageText: `CCTV Face recognized (${confidence ? (confidence * 100).toFixed(1) : '100'}%)`,
       source: 'CCTV',
       videoUrl: video_url || ''
@@ -3817,11 +3768,12 @@ app.post('/api/face/cctv-event', async (req, res) => {
 
     for (const p of punches) {
       const t = new Date(p.time).getTime();
-      const prevT = lastPunchTimeByType[p.type];
+      const punchKey = p.type + ':' + p.source;
+      const prevT = lastPunchTimeByType[punchKey];
       if (prevT !== undefined && (t - prevT) < DEDUPE_WINDOW_MS) {
         continue;
       }
-      lastPunchTimeByType[p.type] = t;
+      lastPunchTimeByType[punchKey] = t;
       uniquePunches.push(p);
     }
     
@@ -3901,12 +3853,14 @@ app.post('/api/face/cctv-event', async (req, res) => {
       }
     }
     
-    // 1. Record camera event log
+    // 1. Record camera event log (include camera_id & camera_name for auditing)
     const cameraEvent = {
       id: eventId || req.body.id || `cctv_log_${randomUUID()}`,
       employeeId: employee.id,
       employeeName: employee.name,
       eventType: resolvedEventType,
+      cameraId: camera_id || '',
+      cameraName: camera_name || '',
       siteName: site_name || 'CCTV Camera',
       timestamp: timestamp,
       date: eventDate,
@@ -3917,6 +3871,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
       videoUrl: video_url || ''
     };
     
+    database.startTransaction();
     const savedEvent = database.saveCameraEvent(cameraEvent);
     
     // 2. Record attendance entry
@@ -3927,11 +3882,20 @@ app.post('/api/face/cctv-event', async (req, res) => {
     }
     
     const savedAttendance = database.saveAttendance(attendanceEntry);
+    database.commitTransaction(deliveryId);
     io.emit('attendance_updated', savedAttendance);
     io.emit('camera_event_recorded', savedEvent);
+    triggerGateFeedbackWebhook(camera_id, 'recognized', {
+      cameraName: camera_name,
+      eventType: resolvedEventType,
+      employeeName: employee.name
+    });
     
     res.json({ success: true, cameraEvent: savedEvent, attendance: savedAttendance });
   } catch (err) {
+    if (database.isBatching) {
+      database.rollbackTransaction();
+    }
     console.error('[API] CCTV event webhook failed:', err);
     res.status(500).json({ error: err.message });
   }
@@ -3953,6 +3917,26 @@ app.get('/api/pending', (req, res) => {
 app.post('/api/pending/resolve', (req, res) => {
   try {
     const { messageId, employeeId, employeeName, siteId, siteName, action, time, date } = req.body;
+    const pending = database.getPendingMessages().find(m=>m.id === messageId);
+    if (!pending) return res.status(409).json({error:'Message has already been handled.'});
+    if (pending.type === 'site_shift') {
+      if (action !== 'site_shift') return res.status(409).json({error:'Review the complete site shift in WhatsApp Log.'});
+      if (database.isBatching) return res.status(409).json({error:'Attendance update in progress. Retry shortly.'});
+      database.startTransaction();
+      try {
+        const record = require('./hybrid').postAssignment(database,
+          {...pending.assignment, matchedEmployeeId:employeeId, isSuccess:true, reason:''},
+          pending.messageText,pending.timestamp,true);
+        database.deletePendingMessage(messageId);
+        database.commitTransaction();
+        io.emit('attendance_updated',record);
+        io.emit('pending_updated');
+        return res.json({success:true,record});
+      } catch (err) {
+        if (database.isBatching) database.rollbackTransaction();
+        return res.status(409).json({error:err.message});
+      }
+    }
 
     let createdEmployeeId = null;
     let createdSiteId = null;
@@ -4077,7 +4061,25 @@ app.post('/api/pending/resolve', (req, res) => {
       }
     }
 
+    let linkedSenderPhone = null;
+    let updatedEmp;
+    if (req.body.linkSenderPhone) {
+      const number = phones.key(pendingMsg?.sender, pendingMsg?.senderJid);
+      if (!number) return res.status(400).json({error:'A valid sender phone is required.'});
+      const owners = phones.matches(pendingMsg.sender, db.employees, pendingMsg.senderJid);
+      if (owners.some(owner => owner.id !== emp.id)) {
+        return res.status(409).json({error:'Sender already linked to another employee.'});
+      }
+      updatedEmp = {...emp};
+      if (!emp.phone) updatedEmp.phone = number;
+      else if (!phones.matches(number, [emp]).length) {
+        updatedEmp.secondaryPhones = [...(emp.secondaryPhones || []), number];
+      }
+      if (pendingMsg.senderJid?.endsWith('@lid')) updatedEmp.whatsappLid = pendingMsg.senderJid.split('@')[0];
+      linkedSenderPhone = number;
+    }
     const saved = database.saveAttendance(record);
+    if (updatedEmp) database.saveEmployee(updatedEmp);
     database.deletePendingMessage(messageId);
 
     // Track resolve action for undo
@@ -4371,88 +4373,17 @@ app.get('/api/messages/recent', (req, res) => {
   res.json(recentMessages);
 });
 
-// --- Selfie Verification Board APIs ---
+// --- Selfie Verification Retired (archived_selfies kept read-only in SQLite) ---
 app.get('/api/selfies', (req, res) => {
-  if (!database.read().selfies) {
-    return res.json([]);
-  }
-  res.json(database.getSelfies().sort((a, b) => b.timestamp.localeCompare(a.timestamp)));
+  res.json({ disabled: true, archivedCount: (database.read().selfies || []).length, items: [] });
 });
 
 app.post('/api/selfies/verify', (req, res) => {
-  try {
-    const { id, adminNotes } = req.body;
-    const db = database.read();
-    if (!db.selfies) db.selfies = [];
-    
-    const selfie = db.selfies.find(s => s.id === id);
-    if (!selfie) {
-      return res.status(404).json({ error: "Selfie record not found" });
-    }
-    
-    selfie.status = 'verified';
-    if (adminNotes !== undefined) selfie.adminNotes = adminNotes;
-    database.writeAtomic(db);
-    
-    // Also trigger attendance check-in update if matched worker exists!
-    const emp = db.employees.find(e => e.id === selfie.employeeId);
-    if (emp) {
-      const parserObj = require('./parser');
-      const mockResult = {
-        isSuccess: true,
-        isList: false,
-        extractedName: emp.name,
-        extractedSite: selfie.siteName || emp.siteId || "Main Site",
-        extractedAction: "in",
-        matchedEmployee: emp,
-        checkInTime: selfie.timestamp,
-        source: 'Selfie'
-      };
-      
-      const loggedRecord = database.recordFromWhatsApp(mockResult, `Selfie manually verified by Admin: ${adminNotes || ''}`);
-      io.emit('attendance_updated', loggedRecord);
-    }
-    
-    io.emit('selfie_updated', selfie);
-    res.json(selfie);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return res.status(410).json({ error: 'Selfie Verification has been retired. Use Gate CCTV or WhatsApp attendance.' });
 });
 
 app.post('/api/selfies/reject', (req, res) => {
-  try {
-    const { id, adminNotes } = req.body;
-    const db = database.read();
-    if (!db.selfies) db.selfies = [];
-    
-    const selfie = db.selfies.find(s => s.id === id);
-    if (!selfie) {
-      return res.status(404).json({ error: "Selfie record not found" });
-    }
-    
-    selfie.status = 'rejected';
-    if (adminNotes !== undefined) selfie.adminNotes = adminNotes;
-    database.writeAtomic(db);
-    
-    // If rejected, update associated attendance notes if exists
-    const emp = db.employees.find(e => e.id === selfie.employeeId);
-    if (emp) {
-      const targetDate = selfie.timestamp.split('T')[0];
-      const recIndex = db.attendance.findIndex(a => a.employeeId === emp.id && a.date === targetDate);
-      if (recIndex >= 0) {
-        db.attendance[recIndex].notes = `[REJECTED SELFIE] ${adminNotes || 'Location invalid'}`;
-        database.writeAtomic(db);
-        database.syncToExcelAsync();
-        io.emit('attendance_updated', db.attendance[recIndex]);
-      }
-    }
-    
-    io.emit('selfie_updated', selfie);
-    res.json(selfie);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return res.status(410).json({ error: 'Selfie Verification has been retired. Use Gate CCTV or WhatsApp attendance.' });
 });
 
 // --- Employee Mobile Self-Service APIs ---
@@ -4634,9 +4565,15 @@ app.post('/api/employees/:id/loans/:loanId/repayments', (req, res) => {
 app.get('/dashboard', (req, res) => {
   res.redirect('/');
 });
+app.get('/selfies', (req, res) => {
+  res.redirect('/camera');
+});
+app.get('/checkin', (req, res) => {
+  res.redirect('/camera');
+});
 const mpaPages = [
-  'logs', 'punches', 'travel', 'profiles', 'employees',
-  'payroll', 'welders', 'selfies', 'camera', 'unknown',
+  'logs', 'punches', 'whatsapp', 'travel', 'profiles', 'employees',
+  'payroll', 'welders', 'camera', 'unknown',
   'sites', 'holidays', 'settings'
 ];
 mpaPages.forEach(page => {
@@ -4646,245 +4583,9 @@ mpaPages.forEach(page => {
 });
 
 
-// --- On-Site Mobile Web Check-In Portal Routes ---
-app.get('/checkin', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'checkin.html'));
-});
-
-app.post('/api/checkin/web', async (req, res) => {
-  try {
-    const { employeeId, base64Data, latitude, longitude, mimetype } = req.body;
-    
-    if (!employeeId || !base64Data || !latitude || !longitude) {
-      return res.status(400).json({ error: "Missing required check-in fields." });
-    }
-    
-    const db = database.read();
-    
-    // Find matched Employee
-    const emp = db.employees.find(e => e.id === employeeId);
-    if (!emp) {
-      return res.status(404).json({ error: "Employee record not found" });
-    }
-    
-    let buffer = Buffer.from(base64Data, 'base64');
-    let ext = mimetype.split('/')[1] || 'jpg';
-    if (ext.includes(';')) ext = ext.split(';')[0];
-    
-    let activeMime = mimetype;
-    if (mimetype.toLowerCase().includes('heic') || mimetype.toLowerCase().includes('heif') || ext.toLowerCase() === 'heic' || ext.toLowerCase() === 'heif') {
-      try {
-        console.log(`[Web Check-In] HEIC image detected. Converting to JPEG on-the-fly...`);
-        const heicConvert = require('heic-convert');
-        const jpegBuffer = await heicConvert({
-          buffer: buffer,
-          format: 'JPEG',
-          quality: 0.8
-        });
-        buffer = jpegBuffer;
-        ext = 'jpeg';
-        activeMime = 'image/jpeg';
-        console.log(`[Web Check-In] HEIC image successfully converted to JPEG.`);
-      } catch (convErr) {
-        console.error(`[Web Check-In] Failed to convert HEIC to JPEG:`, convErr.message);
-      }
-    }
-    
-    // 1. Save image to static folder
-    const selfieDir = path.join(__dirname, 'public', 'uploads', 'selfies');
-    if (!fs.existsSync(selfieDir)) {
-      fs.mkdirSync(selfieDir, { recursive: true });
-    }
-    
-    const filename = `web_${employeeId}_${Date.now()}.${ext}`;
-    const filepath = path.join(selfieDir, filename);
-    fs.writeFileSync(filepath, buffer);
-    const imageUrl = `/uploads/selfies/${filename}`;
-    
-    // 2. Parse EXIF data from uploaded Base64 photo to extract actual capture time!
-    let exifGPS = null;
-    let exifDateTime = null;
-    
-    try {
-      const ExifParser = require('exif-parser');
-      const parser = ExifParser.create(buffer);
-      const result = parser.parse();
-      const tags = result.tags;
-      
-      if (tags) {
-        if (tags.GPSLatitude !== undefined && tags.GPSLongitude !== undefined) {
-          exifGPS = {
-            latitude: Number(tags.GPSLatitude),
-            longitude: Number(tags.GPSLongitude)
-          };
-        }
-        
-        let dateSecs = tags.DateTimeOriginal || tags.ModifyDate || tags.CreateDate;
-        if (dateSecs) {
-          const utcDate = new Date(dateSecs * 1000);
-          const year = utcDate.getUTCFullYear();
-          const month = utcDate.getUTCMonth();
-          const date = utcDate.getUTCDate();
-          const hours = utcDate.getUTCHours();
-          const minutes = utcDate.getUTCMinutes();
-          const seconds = utcDate.getUTCSeconds();
-          
-          const localDate = new Date(year, month, date, hours, minutes, seconds);
-          exifDateTime = localDate.toISOString();
-        }
-      }
-    } catch (e) {
-      console.warn("[Web Check-In] EXIF metadata extraction failed:", e.message);
-    }
-    
-    // 3. Geofence matching (using the browser's hardware GPS, which is highly accurate)
-    let siteName = "—";
-    let siteId = "";
-    let distance = null;
-    let closestSite = null;
-    
-    if (db.sites && db.sites.length > 0) {
-      let minDistance = Infinity;
-      
-      db.sites.forEach(site => {
-        if (site.latitude && site.longitude) {
-          const dist = database.getHaversineDistance(latitude, longitude, site.latitude, site.longitude);
-          if (dist < minDistance) {
-            minDistance = dist;
-            closestSite = site;
-          }
-        }
-      });
-      
-      if (closestSite) {
-        distance = minDistance;
-        if (minDistance <= 200) {
-          siteId = closestSite.id;
-          siteName = closestSite.name;
-        }
-      }
-    }
-    
-    // 4. Time offset (anti-spoofing) checking
-    const receivedTime = new Date();
-    let timeDiffMinutes = 0;
-    
-    if (exifDateTime) {
-      const photoTime = new Date(exifDateTime);
-      timeDiffMinutes = Number((Math.abs(receivedTime - photoTime) / 60000).toFixed(1));
-    }
-    
-    // 5. Evaluate Status
-    let status = "flagged_location";
-    let isWithinBounds = distance !== null && distance <= 200;
-    
-    // Time check: if EXIF datetime is present, gap must be <= 15 minutes!
-    let isRealTime = exifDateTime ? timeDiffMinutes <= 15 : true;
-    
-    // Anti-Spoofing GPS Verification: If photo has EXIF GPS, compare it to the browser's GPS!
-    let isGpsSpoofed = false;
-    if (exifGPS) {
-      const gpsMismatchDist = database.getHaversineDistance(latitude, longitude, exifGPS.latitude, exifGPS.longitude);
-      if (gpsMismatchDist > 150) { // More than 150 meters mismatch between photo capture and submission!
-        isGpsSpoofed = true;
-      }
-    }
-    
-    if (!isWithinBounds) {
-      status = "flagged_location";
-    } else if (!isRealTime) {
-      status = "flagged_time";
-    } else if (isGpsSpoofed) {
-      status = "flagged_location"; // Spoofed GPS location!
-    } else {
-      status = "verified";
-    }
-    
-    let adminNotes = `Checked in via Mobile Web Portal. GPS verified (${Math.round(distance || 0)}m distance).`;
-    if (!isWithinBounds) {
-      adminNotes = `[FLAGGED LOCATION] Off-Site Check-In! Closest registered site is ${closestSite ? closestSite.name : 'none'} (${Math.round(distance || 0)}m away).`;
-    } else if (isGpsSpoofed) {
-      adminNotes = `[SPOOFING SUSPECTED] Geolocation mismatch! Photo EXIF coordinates differ from browser coordinates.`;
-    } else if (!isRealTime) {
-      adminNotes = `[FLAGGED TIME] Photo was clicked earlier (Gap: ${timeDiffMinutes} mins).`;
-    }
-    
-    // 6. Assemble selfie record
-    const selfieRecord = {
-      id: `selfie_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      employeeId: emp.id,
-      employeeName: emp.name,
-      messageId: `web_checkin_${Date.now()}`,
-      imageUrl,
-      timestamp: receivedTime.toISOString(),
-      exifDateTime: exifDateTime || receivedTime.toISOString(), // Fall back to live time if no EXIF
-      exifGPS: exifGPS || { latitude: Number(latitude), longitude: Number(longitude) },
-      siteId,
-      siteName,
-      distance: distance !== null ? Number(distance.toFixed(1)) : null,
-      timeDiffMinutes: Number(timeDiffMinutes.toFixed(1)),
-      status,
-      adminNotes
-    };
-    
-    if (!db.selfies) db.selfies = [];
-    db.selfies.push(selfieRecord);
-    database.writeAtomic(db);
-    
-    // 7. Auto-check-in to attendance database if VERIFIED
-    if (status === "verified") {
-      const parserObj = require('./parser');
-      const mockResult = {
-        isSuccess: true,
-        isList: false,
-        extractedName: emp.name,
-        extractedSite: siteName || emp.siteId || "Main Site",
-        extractedAction: "in",
-        matchedEmployee: emp
-      };
-      
-      const loggedRecord = database.recordFromWhatsApp(mockResult, `Web check-in at ${siteName}`);
-      io.emit('attendance_updated', loggedRecord);
-    } else {
-      // Flagged location/time
-      const parserObj = require('./parser');
-      const mockResult = {
-        isSuccess: true,
-        isList: false,
-        extractedName: emp.name,
-        extractedSite: siteName || emp.siteId || "Main Site",
-        extractedAction: "in",
-        matchedEmployee: emp
-      };
-      const record = database.recordFromWhatsApp(mockResult, `Web check-in at ${siteName}`);
-      
-      const dbRead = database.read();
-      const recIndex = dbRead.attendance.findIndex(a => a.id === record.id);
-      if (recIndex >= 0) {
-        let warningNote = `[FLAGGED SELFIE] Web Geofence Mismatch (${Math.round(distance)}m)`;
-        if (!isRealTime) {
-          warningNote = `[FLAGGED SELFIE] Photo Clicked Earlier (Gap: ${timeDiffMinutes} mins)`;
-        } else if (isGpsSpoofed) {
-          warningNote = `[FLAGGED SELFIE] GPS coordinates spoofed!`;
-        }
-        
-        dbRead.attendance[recIndex].notes = warningNote;
-        dbRead.attendance[recIndex].isManualOverride = false;
-        database.writeAtomic(dbRead);
-        database.syncToExcelAsync();
-        io.emit('attendance_updated', dbRead.attendance[recIndex]);
-      }
-    }
-    
-    // Emit WebSocket notifications
-    io.emit('selfie_received', selfieRecord);
-    io.emit('stats_updated');
-    
-    res.json(selfieRecord);
-  } catch (err) {
-    console.error("Web check-in error:", err);
-    res.status(500).json({ error: err.message });
-  }
+// Legacy web selfie check-in retired
+app.post('/api/checkin/web', (req, res) => {
+  return res.status(410).json({ error: 'Selfie Verification has been retired. Use Gate CCTV or WhatsApp attendance.' });
 });
 
 // --- Monthly Salary Payroll Routes ---
@@ -4899,38 +4600,14 @@ app.get('/api/payroll', (req, res) => {
 
 // Welders Weekly Report Routes
 app.get('/api/welders-weekly', (req, res) => {
-  const { friday } = req.query;
+  const { friday, includeOffice } = req.query;
   if (!friday) {
-    const db = database.read();
-    const uniqueDates = Array.from(new Set(db.attendance.map(a => a.date)));
-    const reportDates = [];
-    uniqueDates.forEach(dStr => {
-      try {
-        const d = new Date(dStr);
-        const dayOfWeek = d.getUTCDay();
-        if (dayOfWeek === 6) { // Saturday
-          const dateNum = d.getUTCDate();
-          const satIndex = Math.ceil(dateNum / 7);
-          if (satIndex === 1 || satIndex === 3 || satIndex === 5) {
-            reportDates.push(dStr);
-          }
-        } else if (dayOfWeek === 5) { // Friday
-          const nextSat = new Date(d.getTime());
-          nextSat.setUTCDate(nextSat.getUTCDate() + 1);
-          const dateNum = nextSat.getUTCDate();
-          const satIndex = Math.ceil(dateNum / 7);
-          if (satIndex !== 1 && satIndex !== 3 && satIndex !== 5) {
-            reportDates.push(dStr);
-          }
-        }
-      } catch (e) {}
-    });
-    const uniqueReportDates = Array.from(new Set(reportDates)).sort((a, b) => b.localeCompare(a));
+    const uniqueReportDates = database.getWeldersWeekEndDates();
     return res.json({ fridays: uniqueReportDates });
   }
   
   try {
-    const reportData = database.getWeldersWeeklyReportData(friday);
+    const reportData = database.getWeldersWeeklyReportData(friday, null, { includeOffice: includeOffice !== '0' && includeOffice !== 'false' });
     res.json({ success: true, friday, data: reportData });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -5183,8 +4860,8 @@ app.get('/api/export/welders-weekly/excel', async (req, res) => {
         "—", // Holidays
         "—", // Holiday Amount
         w.totalWeeklyEarnings, // Gross Payable
-        0.0, // Advance Paid
-        w.totalWeeklyEarnings, // Net Payable
+        w.advancePaid, // Advance Paid
+        w.netPayable, // Net Payable
         w.company || "—"
       ]);
     });
@@ -5671,6 +5348,240 @@ app.get('/api/export/excel', (req, res) => {
   } catch (err) {
     res.status(500).send(`Export failed: ${err.message}`);
   }
+});
+
+// A4 Landscape Employee Directory PDF Exporter
+app.get('/api/export/employees/pdf', (req, res) => {
+  const { status, mode, search } = req.query;
+  let employees = (database.getEmployees() || []).filter(e => e && e.name);
+
+  if (status) {
+    employees = employees.filter(emp => (emp.status || '').toLowerCase() === String(status).toLowerCase());
+  }
+  if (mode) {
+    employees = employees.filter(emp => (emp.modeOfWork || '').toLowerCase() === String(mode).toLowerCase());
+  }
+  if (search) {
+    const q = String(search).toLowerCase().trim();
+    employees = employees.filter(emp =>
+      (emp.name && emp.name.toLowerCase().includes(q)) ||
+      (emp.userId && emp.userId.toLowerCase().includes(q)) ||
+      (emp.designation && emp.designation.toLowerCase().includes(q)) ||
+      (emp.modeOfWork && emp.modeOfWork.toLowerCase().includes(q)) ||
+      (emp.phone && emp.phone.includes(q)) ||
+      (emp.siteId && emp.siteId.toLowerCase().includes(q)) ||
+      (emp.paymentMode && emp.paymentMode.toLowerCase().includes(q))
+    );
+  }
+
+  employees.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+
+  const browserCandidates = [
+    process.env.PUPPETEER_EXECUTABLE_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium'
+  ].filter(Boolean);
+  const browserPath = browserCandidates.find(p => fs.existsSync(p));
+  if (!browserPath) {
+    return res.status(500).json({ error: 'Chrome or Edge executable not found for PDF generation.' });
+  }
+
+  const fmtCurr = (v) => {
+    const n = Number(v);
+    if (!n || isNaN(n) || n <= 0) return '—';
+    return '₹' + n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
+  const shortCategory = (m) => {
+    const s = String(m || '').toLowerCase().trim();
+    if (s.includes('welder')) return 'Welder';
+    if (s.includes('office')) return 'Office';
+    if (s.includes('daily')) return 'Daily';
+    if (s.includes('workshop')) return 'Workshop';
+    return m || '—';
+  };
+  const esc = (s) => String(s ?? '—')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const modeCounts = {};
+  let totalMonthly = 0;
+
+  const rowsHtml = employees.length > 0 ? employees.map((e, idx) => {
+    const cat = shortCategory(e.modeOfWork);
+    modeCounts[cat] = (modeCounts[cat] || 0) + 1;
+    const mw = Number(e.monthlyWage) || 0;
+    if (mw > 0) totalMonthly += mw;
+
+    const phone = e.phone ? `+${String(e.phone).replace(/^\+/, '')}` : '—';
+    const shift = (e.shiftStart && e.shiftEnd) ? `${e.shiftStart}–${e.shiftEnd}` : (e.shiftGroup || '—');
+
+    return `
+      <tr>
+        <td class="num">${idx + 1}</td>
+        <td class="mono">${esc(e.userId || '—')}</td>
+        <td class="name">${esc(e.name)}</td>
+        <td class="mono">${esc(phone)}</td>
+        <td>${esc(e.designation || '—')}</td>
+        <td>${esc(cat)}</td>
+        <td>${esc(e.paymentMode || '—')}</td>
+        <td class="mono">${esc(shift)}</td>
+        <td class="curr">${fmtCurr(e.monthlyWage)}</td>
+        <td class="curr">${fmtCurr(e.dailyRate)}</td>
+        <td class="curr">${fmtCurr(e.hourlyRate)}</td>
+      </tr>`;
+  }).join('\n') : `<tr><td colspan="11" style="text-align:center; padding:18px; color:#64748b;">No employees match the selected filters.</td></tr>`;
+
+  const summaryHtml = Object.entries(modeCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([m, c]) => `<span class="chip">${esc(m)}: <strong>${c}</strong></span>`)
+    .join('');
+
+  const generatedAt = new Date().toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  }) + ' IST';
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Complete Employee Registry</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm 10mm 12mm 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Arial, sans-serif; color: #0f172a; margin: 0; font-size: 9.5px; line-height: 1.35; }
+  .header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 6px; margin-bottom: 8px; }
+  .header h1 { margin: 0; font-size: 16px; letter-spacing: -0.2px; }
+  .header .sub { color: #475569; font-size: 9.5px; margin-top: 2px; }
+  .meta-right { text-align: right; font-size: 9px; color: #334155; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 8px; font-size: 8.5px; color: #1e293b; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  thead { display: table-header-group; }
+  tr { page-break-inside: avoid; break-inside: avoid; }
+  th { background: #1e293b; color: #ffffff; text-align: left; padding: 6px 6px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap; }
+  td { padding: 4.5px 6px; border-bottom: 1px solid #e2e8f0; vertical-align: middle; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  tbody tr:nth-child(even) { background: #f8fafc; }
+  th.num, td.num { text-align: center; width: 32px; color: #64748b; }
+  th.num { color: #ffffff; }
+  .col-id { width: 58px; }
+  .col-name { width: 155px; }
+  .col-phone { width: 108px; }
+  .col-desig { width: 185px; }
+  .col-cat { width: 72px; }
+  .col-comp { width: 105px; }
+  .col-shift { width: 88px; }
+  .col-wage { width: 92px; }
+  .col-daily { width: 82px; }
+  .col-hourly { width: 82px; }
+  .mono { font-family: Consolas, monospace; font-size: 8.7px; }
+  .name { font-weight: 600; color: #0f172a; }
+  th.curr, td.curr { text-align: right; font-variant-numeric: tabular-nums; font-weight: 500; }
+  th.curr { font-weight: 600; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>Complete Employee Directory &amp; Pay Structure</h1>
+      <div class="sub">Attendance &amp; Payroll Management System — Total Employees: <strong>${employees.length}</strong></div>
+    </div>
+    <div class="meta-right">
+      Generated: <strong>${esc(generatedAt)}</strong><br>
+      Monthly Fixed Wage Sum (Listed): <strong>${fmtCurr(totalMonthly)}</strong>
+    </div>
+  </div>
+  ${summaryHtml ? `<div class="chips">${summaryHtml}</div>` : ''}
+  <table>
+    <colgroup>
+      <col style="width: 32px;">
+      <col class="col-id">
+      <col class="col-name">
+      <col class="col-phone">
+      <col class="col-desig">
+      <col class="col-cat">
+      <col class="col-comp">
+      <col class="col-shift">
+      <col class="col-wage">
+      <col class="col-daily">
+      <col class="col-hourly">
+    </colgroup>
+    <thead>
+      <tr>
+        <th class="num">#</th>
+        <th>Emp ID</th>
+        <th>Employee Name</th>
+        <th>Phone Number</th>
+        <th>Designation</th>
+        <th>Category</th>
+        <th>Company</th>
+        <th>Shift</th>
+        <th class="curr">Monthly Wage</th>
+        <th class="curr">Daily Rate</th>
+        <th class="curr">Hourly Rate</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+  </table>
+</body>
+</html>`;
+
+  const stamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+  const tmpHtml = path.join(os.tmpdir(), `employees_report_${stamp}.html`);
+  const tmpPdf = path.join(os.tmpdir(), `employees_report_${stamp}.pdf`);
+  const fileDateStr = getLocalDateString();
+
+  try {
+    fs.writeFileSync(tmpHtml, html, 'utf8');
+  } catch (writeErr) {
+    return res.status(500).json({ error: `Failed to prepare PDF HTML: ${writeErr.message}` });
+  }
+
+  const cleanup = () => {
+    try { if (fs.existsSync(tmpHtml)) fs.unlinkSync(tmpHtml); } catch (e) {}
+    try { if (fs.existsSync(tmpPdf)) fs.unlinkSync(tmpPdf); } catch (e) {}
+  };
+
+  execFile(
+    browserPath,
+    [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--no-pdf-header-footer',
+      `--print-to-pdf=${tmpPdf}`,
+      pathToFileURL(tmpHtml).href
+    ],
+    { timeout: 25000 },
+    (err) => {
+      if (err || !fs.existsSync(tmpPdf)) {
+        cleanup();
+        console.error('[Export Employees PDF] Generation failed:', err ? err.message : 'PDF file missing');
+        return res.status(500).json({ error: `PDF export failed: ${err ? err.message : 'Output file not generated'}` });
+      }
+      try {
+        const pdfBuffer = fs.readFileSync(tmpPdf);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="Employees_List_${fileDateStr}.pdf"`);
+        res.send(pdfBuffer);
+      } catch (readErr) {
+        res.status(500).json({ error: `Failed to read generated PDF: ${readErr.message}` });
+      } finally {
+        cleanup();
+      }
+    }
+  );
 });
 
 // Premium Monthly Salary Sheet Excel (.xlsx) Exporter
@@ -6862,6 +6773,10 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, () => {
+  const backupPostgres = require('./backup_postgres');
+  const runBackup = () => backupPostgres().catch(err => console.error('[PostgreSQL backup]', err.message));
+  runBackup();
+  setInterval(runBackup, 3600000).unref();
   console.log(`=============================================================`);
   console.log(`  Attendance Dashboard running at: http://localhost:${PORT}`);
   console.log(`=============================================================`);
@@ -7005,10 +6920,13 @@ server.listen(PORT, () => {
                 source: cam.source,
                 site_name: siteName,
                 event_type: cam.eventType,
-                threshold: cam.threshold || 0.36,
+                threshold: cam.threshold || 0.42,
                 invert_direction: cam.invertDirection,
                 y_line_percent: cam.yLinePercent,
-                ignore_roi: cam.ignoreRoi
+                ignore_roi: cam.ignoreRoi,
+                punch_zone: cam.punchZone || null,
+                dwell_seconds: cam.dwellSeconds ?? 1.0,
+                require_face_facing: cam.requireFaceFacing !== false
               }),
               signal: AbortSignal.timeout(5000)
             });
@@ -7028,14 +6946,14 @@ server.listen(PORT, () => {
   }, 15 * 1000); // every 15 seconds
   // ───────────────────────────────────────────────────────────────────────────
 
-  // ── 40-Day Media Retention Auto-Cleanup ──────────────────────────────────────
-  function cleanupOldMedia(maxAgeDays = 40) {
+  // ── Media Retention Auto-Cleanup (21 days) & Log Rotation ────────────────────
+  function cleanupOldMedia(maxAgeDays = 21) {
     try {
       const cutoffMs = Date.now() - (maxAgeDays * 24 * 60 * 60 * 1000);
       const targetDirs = [
         path.join(__dirname, 'public', 'uploads', 'camera_videos'),
         path.join(__dirname, 'public', 'uploads', 'camera'),
-        path.join(__dirname, 'public', 'uploads', 'selfies')
+        path.join(__dirname, 'public', 'uploads', 'unknown')
       ];
 
       let deletedCount = 0;
@@ -7072,9 +6990,10 @@ server.listen(PORT, () => {
     }
   }
 
+  const retentionDays = Math.max(1, Number(process.env.MEDIA_RETENTION_DAYS) || 30);
   // Run initial cleanup on startup, then sweep every 24 hours
-  cleanupOldMedia(40);
-  setInterval(() => cleanupOldMedia(40), 24 * 60 * 60 * 1000);
+  cleanupOldMedia(retentionDays);
+  setInterval(() => cleanupOldMedia(retentionDays), 24 * 60 * 60 * 1000);
 });
 
 

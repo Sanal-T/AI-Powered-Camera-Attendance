@@ -1,12 +1,27 @@
+const phones = require('./public/phone-match');
+const hybrid = require('./hybrid');
 const fs = require('fs');
 const path = require('path');
 const XLSX = require('xlsx');
 const { randomUUID } = require('node:crypto');
 const { Worker, isMainThread, workerData } = require('node:worker_threads');
+require('dotenv').config({path:path.join(__dirname,'.env')});
+const PostgresStore = require('./postgres_store');
 
 const DB_PATH = path.join(__dirname, 'data.json');
 const BACKUPS_DIR = path.join(__dirname, 'backups');
 const EXCEL_PATH = path.join(__dirname, 'Attendance_Payroll.xlsx');
+
+const SOURCE_PRIORITY = {
+  'MANUAL': 100,
+  'Manual': 100,
+  'WhatsApp': 80,
+  'Biometric': 70,
+  'Punching Machine': 70,
+  'Selfie': 60,
+  'CCTV': 50,
+  'Auto': 10
+};
 
 function getLocalDateString(dateInput = new Date()) {
   const d = new Date(dateInput);
@@ -60,6 +75,17 @@ const DEFAULT_DB = {
 class Database {
   constructor() {
     this.dbCache = null;
+    const cluster = path.join(__dirname, 'attendance-pg');
+    if (fs.existsSync(cluster) && process.env.ATTENDANCE_DATABASE_URL?.includes('@127.0.0.1:55432/')) {
+      const ctl = path.join(process.env.ProgramFiles, 'PostgreSQL', '16', 'bin', 'pg_ctl.exe');
+      const {spawnSync,execFileSync} = require('node:child_process');
+      const opts = {windowsHide:true,stdio:'ignore'};
+      const ready = path.join(path.dirname(ctl), 'pg_isready.exe');
+      if (spawnSync(ready,['-h','127.0.0.1','-p','55432','-U','attendance'],opts).status === 2) {
+        execFileSync(ctl,['start','-D',cluster,'-l',path.join(cluster,'server.log'),'-w'],opts);
+      }
+    }
+    this.pg = new PostgresStore();
     this.isSyncingExcel = false;
     this.pendingExcelSync = false;
     this.isBatching = false;
@@ -70,8 +96,7 @@ class Database {
     this.lastBackupTime = Date.now();
     this.init();
 
-    process.on('beforeExit', () => this.flushToDiskSync());
-    process.on('exit', () => this.flushToDiskSync());
+
   }
 
   startTransaction() {
@@ -82,7 +107,15 @@ class Database {
     console.log("[Database] Started batch update transaction (in-memory caching active).");
   }
 
-  commitTransaction() {
+  rollbackTransaction() {
+    this.transactionDepth = 0;
+    this.isBatching = false;
+    this.batchDb = null;
+    this.dbCache = null;
+    this.dbCache = this.pg.request('reload');
+  }
+
+  commitTransaction(deliveryId) {
     if (this.transactionDepth > 0) {
       this.transactionDepth--;
     }
@@ -90,7 +123,7 @@ class Database {
       this.isBatching = false;
       const db = this.batchDb;
       this.batchDb = null;
-      this.writeAtomic(db);
+      this.writeAtomic(db, false, deliveryId);
       console.log("[Database] Committed batch update transaction (disk write finalized).");
       this.syncToExcelAsync();
     }
@@ -102,24 +135,60 @@ class Database {
       fs.mkdirSync(BACKUPS_DIR, { recursive: true });
     }
 
-    if (!fs.existsSync(DB_PATH)) {
-      this.dbCache = DEFAULT_DB;
-      this.writeAtomic(DEFAULT_DB);
-    } else {
+    if (!process.env.ATTENDANCE_DATABASE_URL) throw Error('Missing ATTENDANCE_DATABASE_URL');
+    this.dbCache = this.pg.request('open');
+    const marker = path.join(__dirname, 'data', 'postgres-migrated');
+    if (!this.dbCache) {
+      if (fs.existsSync(marker)) throw Error('Empty PostgreSQL after cutover. Restore backup before starting.');
+      const backup = path.join(BACKUPS_DIR, 'pre-postgres-' + Date.now() + '.json');
+      fs.copyFileSync(DB_PATH, backup, fs.constants.COPYFILE_EXCL);
+      const source = fs.readFileSync(backup);
+      this.dbCache = JSON.parse(source);
+      this.applySalaryPlan();
+      const audit = JSON.parse(fs.readFileSync(path.join(BACKUPS_DIR, 'pre_overhaul_2026-12-31', 'data.json')));
+      const suspect = new Set(audit.attendance.filter(a => /^(2012|2016|2027)-/.test(a.date))
+        .map(a => JSON.stringify([a.id,a.employeeId,a.date])));
+      this.dbCache.quarantinedAttendance = [];
+      this.dbCache.attendance = this.dbCache.attendance.filter(row => {
+        if (!suspect.has(JSON.stringify([row.id,row.employeeId,row.date]))) return true;
+        this.dbCache.quarantinedAttendance.push(row);
+        return false;
+      });
+      if (!source.equals(fs.readFileSync(DB_PATH))) throw Error('Legacy database changed during migration');
+      this.pg.request('migrate',this.dbCache);
+      console.log('Verified PostgreSQL migration from',backup);
+    }
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker,new Date().toISOString());
+    this.finishInit();
+  }
+
+  applySalaryPlan() {
+    const planPath = path.join(BACKUPS_DIR, 'salary-review-20261231.json');
+    if (fs.existsSync(planPath)) {
       try {
-        // Load and cache
-        this.dbCache = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-      } catch (err) {
-        console.error("Corrupted database file. Attempting recovery from backups...", err);
-        if (this.recoverFromBackup()) {
-          // loaded by recoverFromBackup
-        } else {
-          this.dbCache = DEFAULT_DB;
-          this.writeAtomic(DEFAULT_DB);
+        const raw = fs.readFileSync(planPath);
+        const digest = require('node:crypto').createHash('sha256').update(raw).digest('hex');
+        if (digest !== '1602133b9e68237a9e35e7fce6e80750eab45b568eda69534c067d4ce26fd1f4') return;
+        const employees = this.dbCache.employees.map(employee => ({ ...employee }));
+        for (const row of JSON.parse(raw)) {
+          const matches = employees.filter(e => e.id === row.id);
+          const employee = matches[0];
+          if (matches.length !== 1 || employee.name !== row.name || String(employee.userId) !== row.userId ||
+              Object.entries(row.before).some(([key, value]) => (employee[key] ?? null) !== value)) {
+            throw new Error('Salary source changed for ' + row.name);
+          }
+          Object.assign(employee, row.after);
         }
+        const updated = { ...this.dbCache, employees };
+        this.dbCache = updated;
+        console.log('[Database] Applied nine verified salary updates.');
+      } catch (err) {
+        throw err;
       }
     }
+  }
 
+  finishInit() {
     // Auto-seed exactly the 12 user-provided calendar holidays if missing, empty, or outdated
     const db = this.read();
     if (!db.holidays || db.holidays.length === 0 || db.holidays.some(h => h.name === "Mannam Jayanthi" || h.name === "Maundy Thursday")) {
@@ -159,105 +228,32 @@ class Database {
     if (this.dbCache) {
       return this.dbCache;
     }
-    try {
-      const data = fs.readFileSync(DB_PATH, 'utf8');
-      this.dbCache = JSON.parse(data);
-      return this.dbCache;
-    } catch (err) {
-      console.error("Error reading database:", err);
-      return DEFAULT_DB;
-    }
+    throw Error('PostgreSQL cache unavailable');
   }
 
-  // Write DB atomically to prevent corruption
-  // Cache is updated synchronously (instant reads), file write is debounced and async (non-blocking).
-  writeAtomic(data, immediate = false) {
-    this.dbCache = data; // Update in-memory cache immediately — reads are instant
+  writeAtomic(data, immediate = false, deliveryId) {
+    this.dbCache = data;
     if (this.isBatching) {
       this.batchDb = data;
       return true;
     }
-
-    if (immediate) {
-      if (this.saveTimeout) {
-        clearTimeout(this.saveTimeout);
-        this.saveTimeout = null;
-      }
-      this.flushToDiskSync();
-      return true;
+    try {
+      this.pg.request('save', data, deliveryId);
+    } catch (err) {
+      this.dbCache = null;
+      this.dbCache = this.pg.request('reload');
+      throw err;
     }
-
-    // Debounce disk writes to at most once per 1000ms
-    if (!this.saveTimeout) {
-      this.saveTimeout = setTimeout(() => {
-        this.saveTimeout = null;
-        this.flushToDisk();
-      }, 1000);
+    if (Date.now() - this.lastBackupTime > 3600000) {
+      this.lastBackupTime = Date.now();
+      this.createBackup(data);
     }
-
     return true;
   }
 
-  flushToDisk() {
-    if (!this.dbCache) return;
-    if (this.isSaving) {
-      this.pendingSave = true;
-      return;
-    }
-    this.isSaving = true;
+  flushToDiskSync() { return this.writeAtomic(this.dbCache); }
+  flushToDisk() { return this.flushToDiskSync(); }
 
-    const tempPath = `${DB_PATH}.tmp`;
-    const serialized = JSON.stringify(this.dbCache);
-
-    fs.writeFile(tempPath, serialized, 'utf8', (err) => {
-      if (err) {
-        console.error("Atomic database write failed:", err);
-        this.isSaving = false;
-        return;
-      }
-
-      fs.rename(tempPath, DB_PATH, (renameErr) => {
-        this.isSaving = false;
-        if (renameErr) {
-          try {
-            if (fs.existsSync(DB_PATH)) fs.unlinkSync(DB_PATH);
-            fs.renameSync(tempPath, DB_PATH);
-          } catch (e) {
-            console.error("Atomic database rename failed:", e.message);
-          }
-        }
-
-        // Automated periodic backup (hourly)
-        const now = Date.now();
-        if (now - this.lastBackupTime > 3600000) {
-          this.lastBackupTime = now;
-          this.createBackup(this.dbCache);
-        }
-
-        if (this.pendingSave) {
-          this.pendingSave = false;
-          this.flushToDisk();
-        }
-      });
-    });
-  }
-
-  flushToDiskSync() {
-    if (!this.dbCache) return;
-    try {
-      const tempPath = `${DB_PATH}.tmp`;
-      const serialized = JSON.stringify(this.dbCache);
-      fs.writeFileSync(tempPath, serialized, 'utf8');
-      try {
-        if (fs.existsSync(DB_PATH)) fs.unlinkSync(DB_PATH);
-      } catch (e) {}
-      fs.renameSync(tempPath, DB_PATH);
-    } catch (err) {
-      console.error("Atomic database sync write failed:", err);
-    }
-  }
-
-  // Create a database backup file
   createBackup(data) {
     try {
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -278,6 +274,40 @@ class Database {
     } catch (err) {
       console.error("Backup creation failed:", err);
     }
+  }
+
+  getPunchesBySource(source, options = {}) {
+    const db = this.read();
+    const empById = new Map((db.employees || []).map(e => [e.id, e]));
+    const rows = [];
+    for (const att of (db.attendance || [])) {
+      if (!att || !Array.isArray(att.punches)) continue;
+      if (options.startDate && att.date < options.startDate) continue;
+      if (options.endDate && att.date > options.endDate) continue;
+      const emp = empById.get(att.employeeId);
+      for (const p of att.punches) {
+        if (!p) continue;
+        const pSrc = p.source || att.source || 'WhatsApp';
+        if (source && String(pSrc).toLowerCase() !== String(source).toLowerCase()) continue;
+        rows.push({
+          attendance_id: att.id,
+          employee_id: att.employeeId,
+          employee_name: emp ? emp.name : att.employeeName,
+          user_id: emp ? emp.userId : '',
+          date: att.date,
+          time: p.time,
+          type: p.type,
+          source: pSrc,
+          site_name: p.siteName || att.siteName || '',
+          camera_id: p.cameraId || '',
+          camera_name: p.cameraName || '',
+          confidence: p.confidence ?? null,
+          message_text: p.messageText || att.messageText || '',
+          video_url: p.videoUrl || ''
+        });
+      }
+    }
+    return rows.sort((a, b) => String(b.time || b.date).localeCompare(String(a.time || a.date))).slice(0, options.limit || 500);
   }
 
   archiveHistoricalCameraEvents(events) {
@@ -347,30 +377,6 @@ class Database {
   }
 
   // Recover from latest backup if main db corrupted
-  recoverFromBackup() {
-    try {
-      if (!fs.existsSync(BACKUPS_DIR)) return false;
-      const files = fs.readdirSync(BACKUPS_DIR)
-        .map(f => ({ name: f, path: path.join(BACKUPS_DIR, f), time: fs.statSync(path.join(BACKUPS_DIR, f)).mtime }))
-        .sort((a, b) => b.time - a.time);
-
-      for (const file of files) {
-        try {
-          const raw = fs.readFileSync(file.path, 'utf8');
-          const parsed = JSON.parse(raw);
-          this.writeAtomic(parsed);
-          console.log(`Recovered database from backup: ${file.name}`);
-          return true;
-        } catch (e) {
-          // Keep trying older backups
-        }
-      }
-    } catch (err) {
-      console.error("Backup recovery failed:", err);
-    }
-    return false;
-  }
-
   toTitleCase(name) {
     if (!name) return "";
     return name
@@ -414,8 +420,11 @@ class Database {
     // Recalculate attendance records for the current month to apply any changed shift times/rates
     const currentMonthLabel = getLocalDateString().substring(0, 7); // "YYYY-MM"
     db.attendance = (db.attendance || []).map(record => {
-      if (record.employeeId === saved.id && record.date && record.date.startsWith(currentMonthLabel)) {
+      if (record.employeeId === saved.id && record.date && record.date.startsWith(currentMonthLabel) && !record.isManualOverride) {
         try {
+          if (record.workAssignments?.length && record.status !== 'leave') {
+            hybrid.applyWorkday(record,this.getEmployeeShiftForDate(saved,record.date));
+          }
           const updatedRecord = this.calculateShift(saved, record.checkIn, record.checkOut, record);
           record.duration = updatedRecord.durationMinutes;
           record.regularHours = updatedRecord.regularHours;
@@ -589,12 +598,12 @@ class Database {
     
     if (!db.pending_messages) db.pending_messages = [];
     
-    // De-duplicate by timestamp + text
-    const exists = db.pending_messages.some(m => m.messageText === msg.messageText && m.sender === msg.sender);
-    if (!exists) {
-      db.pending_messages.push(msg);
-      this.writeAtomic(db);
-    }
+    // Each unmatched worker in a team report needs an independent review.
+    const duplicate = db.pending_messages.find(m => phones.same(m.sender, msg.sender) &&
+      (msg.reportKey ? m.reportKey === msg.reportKey : !m.reportKey && m.messageText === msg.messageText));
+    if (duplicate) return duplicate;
+    db.pending_messages.push(msg);
+    this.writeAtomic(db);
     return msg;
   }
 
@@ -658,7 +667,7 @@ class Database {
       db.pending_messages = db.pending_messages.filter(pendingMsg => {
         const isMatch = matchedMessages.some(m => 
           m.id === pendingMsg.id || 
-          (m.sender === pendingMsg.sender && m.body === pendingMsg.messageText)
+          (phones.same(m.sender, pendingMsg.sender) && m.body === pendingMsg.messageText)
         );
         return !isMatch;
       });
@@ -825,6 +834,10 @@ class Database {
             diffMs += Number(record.hospitalHours) * 3600000;
           }
           
+          if (record?.workAssignments?.length && record.paidIntervals?.length && !record.isManualOverride) {
+            // A gate exit during assigned field work isn't a lunch break.
+            diffMs = record.paidIntervals.reduce((sum, p) => sum + Date.parse(p.end) - Date.parse(p.start), 0);
+          }
           durationMinutes = Math.max(0, Math.floor(diffMs / 60000));
           totalHours = Number((durationMinutes / 60).toFixed(2));
         }
@@ -883,6 +896,11 @@ class Database {
       regularHours = totalHours;
     }
 
+    if (isEligible && record?.workAssignments?.length && record.earlyApprovedFrom) {
+      const approvedEarly = Math.max(0,(record.earlyMinutes || 0)-(record.unapprovedEarlyMinutes || 0));
+      // Approved early minutes must not be rounded into a second overtime payment.
+      otHours = Number(Math.max(otHours, Math.min(totalHours,approvedEarly/60)).toFixed(2));
+    }
     if (isEligible) {
       // Hourly pay * total hours (including overtime) + travel time at travelPaidRatio (default 0.5)
       calculatedWage = Number(((totalHours * hourlyRate) + travelPay).toFixed(2));
@@ -915,12 +933,12 @@ class Database {
       return { skipped: true, monthStr, updated: 0 };
     }
 
-    if (fs.existsSync(DB_PATH)) {
+    if (db) {
       try {
         if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const backupPath = path.join(backupDir, `data_pre_${monthStr}_pay_recalc_${stamp}.json`);
-        fs.copyFileSync(DB_PATH, backupPath);
+        fs.writeFileSync(backupPath, JSON.stringify(db), {flag:'wx'});
         console.log(`[Database] Pre-recalc backup saved to ${backupPath}`);
       } catch (bakErr) {
         console.error('[Database] Aborting pay recalculation because backup failed:', bakErr.message);
@@ -973,7 +991,7 @@ class Database {
   getAttendanceForDate(dateStr, db = null) {
     const activeDb = db || this.read();
     const employees = (activeDb.employees || []).filter(e => e && e.status === 'active');
-    const logs = (activeDb.attendance || []).filter(log => log && log.date === dateStr);
+    const logs = hybrid.payrollDays((activeDb.attendance || []).filter(log => log && log.date === dateStr));
     
     // Map out employees already logged
     const loggedMap = new Map();
@@ -1198,7 +1216,7 @@ class Database {
       }
     }
 
-    this.writeAtomic(db);
+    this.writeAtomic(db, false, event.id.match(/^cctv_log_([a-f0-9]{32})$/)?.[1]);
     return event;
   }
 
@@ -1363,6 +1381,26 @@ class Database {
 
   // Save/Update attendance log
   // Handles manual adjustments and triggers shift calculations
+  approveWorkday({id, date, employeeId, action, reportKey, earlyMinutes}) {
+    const current = this.read().attendance.find(r => r.id === id && r.date === date && r.employeeId === employeeId);
+    if (!current?.workAssignments?.length || current.isManualOverride || current.status === 'leave')
+      throw Error('This day cannot be approved. Refresh the log.');
+    const row = structuredClone(current);
+    const emp = this.getEmployees().find(e => e.id === employeeId);
+    const shift = this.getEmployeeShiftForDate(emp,date);
+    if (action === 'site') {
+      const job = row.workAssignments.find(j => j.reportKey === reportKey);
+      if (!job || job.siteId || job.approvedAt) throw Error('Site already reviewed or unavailable.');
+      job.approvedAt = new Date().toISOString();
+    } else if (action === 'early') {
+      hybrid.applyWorkday(row,shift);
+      if (!row.unapprovedEarlyMinutes || row.earlyMinutes !== earlyMinutes) throw Error('Early time changed. Refresh before approval.');
+      row.earlyApprovedFrom = row.firstWorkStart;
+      row.earlyApprovedAt = new Date().toISOString();
+    } else throw Error('Choose a site or early time to approve.');
+    return this.saveAttendance(row);
+  }
+
   saveAttendance(record) {
     const db = this.read();
     const employee = db.employees.find(e => e.id === record.employeeId);
@@ -1376,6 +1414,12 @@ class Database {
     record.employeeName = employee.name;
     record.date = record.date || getLocalDateString();
 
+    const existingIndex = db.attendance.findIndex(a => a.employeeId === record.employeeId && a.date === record.date);
+    const priorDay = db.attendance[existingIndex];
+    if (priorDay?.isManualOverride && !record.isManualOverride && !/^manual$/i.test(record.source || '')) return priorDay;
+    if (priorDay?.workAssignments?.length && record.source === 'MANUAL' && !record.isManualOverride) {
+      throw Error('Use manual override to change an assigned workday.');
+    }
     // Manual override forces punches to exactly matching new times
     if (record.isManualOverride) {
       record.punches = [];
@@ -1386,11 +1430,16 @@ class Database {
         record.punches.push({ time: record.checkOut, type: 'out', siteName: record.siteName || '—', messageText: 'Manually Entered Check-Out' });
       }
     }
-    this.ensurePunches(record);
+    if (priorDay?.workAssignments?.length && !record.isManualOverride && record.status !== 'leave') {
+      record.workAssignments ??= priorDay.workAssignments;
+      record.earlyApprovedFrom ??= priorDay.earlyApprovedFrom;
+      record.priorTravelHours ??= priorDay.priorTravelHours;
+      record.punches ??= [];
+    }
+    if (!record.workAssignments?.length || record.isManualOverride) this.ensurePunches(record);
 
     // Smart Multi-Shift Merging:
     // If a record for the same employee and date already exists under a different ID, merge them.
-    const existingIndex = db.attendance.findIndex(a => a.employeeId === record.employeeId && a.date === record.date);
     if (existingIndex >= 0) {
       const existing = db.attendance[existingIndex];
       if (existing.id !== record.id) {
@@ -1432,8 +1481,8 @@ class Database {
         } else {
           // Standard Multi-Shift Merging:
           // Build punches for both existing and incoming
-          this.ensurePunches(existing);
-          this.ensurePunches(record);
+          if (!existing.workAssignments?.length) this.ensurePunches(existing);
+          if (!record.punches.length) this.ensurePunches(record);
 
           // Filter out prior Auto-Checkout punches only when an incoming real check-out replaces them
           const cleanIncomingPunches = record.punches.filter(p => !p.messageText || !p.messageText.includes('System Auto-Checkout'));
@@ -1447,19 +1496,33 @@ class Database {
             record.autoCheckedOut = true;
           }
 
-          // Combine and de-duplicate punches by time and type
-          const combinedPunches = [...cleanExistingPunches, ...cleanIncomingPunches];
+          // Combine and de-duplicate punches within a 3-minute window per type (keeps distinct lunch/multi-shift punches)
+          const combinedPunches = [...cleanExistingPunches, ...cleanIncomingPunches]
+            .filter(p => p && p.time)
+            .sort((a, b) => new Date(a.time) - new Date(b.time));
           const uniquePunches = [];
-          const seen = new Set();
-          combinedPunches.forEach(p => {
-            const key = `${p.time}_${p.type}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              uniquePunches.push(p);
+          const lastMsByType = {};
+          const PUNCH_DEDUPE_WINDOW_MS = 3 * 60 * 1000;
+          for (const p of combinedPunches) {
+            const tMs = new Date(p.time).getTime();
+            const pType = (p.type || 'in') + (record.workAssignments?.length ? ':' + p.source : '');
+            const prevMs = lastMsByType[pType];
+            if (Number.isFinite(tMs) && prevMs !== undefined && Math.abs(tMs - prevMs) < PUNCH_DEDUPE_WINDOW_MS) {
+              // Keep higher-priority source or newer metadata inside window
+              const lastIdx = uniquePunches.findLastIndex ? uniquePunches.findLastIndex(x => (x.type || 'in') === (p.type || 'in') && (!record.workAssignments?.length || x.source === p.source)) : -1;
+              if (lastIdx >= 0) {
+                const prev = uniquePunches[lastIdx];
+                const prevPri = SOURCE_PRIORITY[prev.source] || 0;
+                const nextPri = SOURCE_PRIORITY[p.source] || 0;
+                if (nextPri > prevPri) uniquePunches[lastIdx] = p;
+              }
+              continue;
             }
-          });
+            if (Number.isFinite(tMs)) lastMsByType[pType] = tMs;
+            uniquePunches.push(p);
+          }
           
-          record.punches = uniquePunches.sort((a, b) => new Date(a.time) - new Date(b.time));
+          record.punches = uniquePunches;
 
           // Set checkIn to the earliest punch
           // Set checkOut to the latest punch
@@ -1539,6 +1602,9 @@ class Database {
       }
     }
 
+    if (record.workAssignments?.length && !record.isManualOverride && record.status !== 'leave') {
+      hybrid.applyWorkday(record, this.getEmployeeShiftForDate(employee,record.date));
+    }
     // Strict Late Check-in Check against registry shift start time
     const { shiftStart } = this.getEmployeeShiftForDate(employee, record.date);
     if (record.checkIn && shiftStart && shiftStart.includes(':')) {
@@ -1581,18 +1647,8 @@ class Database {
       record.isHospitalExempt = false;
     }
 
-    // Check if check-out time is supplied and check-in exists. If so, calculate math if not explicitly overridden by manual edit
-    // Safeguard: If manual override is enabled but all override values are zero, we fall back to auto-calculation to avoid accidental zeroing.
-    const isManualOverrideActuallyZero = record.isManualOverride && 
-      Number(record.regularHours) === 0 && 
-      Number(record.otHours) === 0 && 
-      Number(record.extraHours) === 0 && 
-      Number(record.calculatedWage) === 0;
-
-    if (record.checkIn && record.checkOut && (!record.isManualOverride || isManualOverrideActuallyZero)) {
-      if (isManualOverrideActuallyZero) {
-        record.isManualOverride = false;
-      }
+    // Respect explicit manual overrides (never auto-clear a 0h manual override!)
+    if (record.checkIn && record.checkOut && !record.isManualOverride) {
       const shiftMath = this.calculateShift(employee, record.checkIn, record.checkOut, record);
       record.duration = shiftMath.durationMinutes;
       record.regularHours = shiftMath.regularHours;
@@ -1674,13 +1730,22 @@ class Database {
     }
 
     // Insert or update
-    const index = db.attendance.findIndex(a => a.id === record.id || (a.employeeId === record.employeeId && a.date === record.date));
+    const index = existingIndex;
     if (index >= 0) {
       if (db.attendance[index].isManualOverride && !record.isManualOverride && record.source !== 'MANUAL' && record.source !== 'Manual') {
         console.log(`[Database] Skipping update for employee ${record.employeeName} on ${record.date} because a manual override is active.`);
         return db.attendance[index];
       }
-      db.attendance[index] = { ...db.attendance[index], ...record };
+      const prevRec = db.attendance[index];
+      const prevPri = SOURCE_PRIORITY[prevRec.source] || 0;
+      const nextPri = SOURCE_PRIORITY[record.source] || 0;
+      const mergedSource = nextPri >= prevPri ? (record.source || prevRec.source) : prevRec.source;
+      db.attendance[index] = {
+        ...prevRec,
+        ...record,
+        source: mergedSource,
+        verifiedBy: record.verifiedBy || prevRec.verifiedBy
+      };
     } else {
       db.attendance.push(record);
     }
@@ -1704,6 +1769,8 @@ class Database {
         id: `msg_${Date.now()}_${Math.floor(Math.random() * 1000000)}`,
         timestamp: messageTimestamp || new Date().toISOString(),
         sender: parsedData.rawSender || "Unknown",
+        senderJid: parsedData.senderJid || "",
+        senderNameHint: parsedData.senderNameHint || "",
         messageText: rawText,
         reason: parsedData.reason || "Unable to extract details",
         extractedName: parsedData.extractedName,
@@ -1721,6 +1788,8 @@ class Database {
         id: `msg_${Date.now()}_${Math.floor(Math.random() * 1000000)}`,
         timestamp: messageTimestamp || new Date().toISOString(),
         sender: parsedData.rawSender || "Unknown",
+        senderJid: parsedData.senderJid || "",
+        senderNameHint: parsedData.senderNameHint || "",
         messageText: rawText,
         reason: "Worker name unrecognized in directory",
         extractedName: parsedData.extractedName,
@@ -1813,6 +1882,7 @@ class Database {
         checkIn: parsedData.checkInTime,
         checkOut: parsedData.checkOutTime,
         messageText: rawText,
+        source: parsedData.source || 'WhatsApp',
         status: "completed",
         travelHours: parsedData.travelHours || 0.0,
         punches: []
@@ -2078,6 +2148,18 @@ class Database {
 
   // Handles both single items and supervisor list items
   recordFromWhatsApp(parsedData, rawText, messageTimestamp = null) {
+    if (parsedData.siteReport) {
+      const ownBatch = !this.isBatching;
+      if (ownBatch) this.startTransaction();
+      try {
+        const result = hybrid.postReport(this,parsedData,rawText,messageTimestamp || new Date().toISOString());
+        if (ownBatch) this.commitTransaction();
+        return result;
+      } catch (err) {
+        if (ownBatch && this.isBatching) this.rollbackTransaction();
+        throw err;
+      }
+    }
     if (parsedData.isList) {
       // Option 2: Supervisor Consolidated Line List
       const logs = [];
@@ -2093,8 +2175,7 @@ class Database {
       const senderPhone = parsedData.items.find(i => i.rawSender)?.rawSender;
       if (senderPhone) {
         const db = this.read();
-        const cleanSender = senderPhone.replace(/\D/g, '');
-        const supervisor = db.employees.find(e => e.phone && e.phone.replace(/\D/g, '') === cleanSender && e.status === 'active');
+        const supervisor = hybrid.supervisorFor(parsedData, db.employees);
         if (supervisor) {
           // Check if supervisor is already in the parsed list with a valid shift (e.g. checkIn and checkOut both set)
           const supervisorItems = parsedData.items.filter(item => item.matchedEmployeeId === supervisor.id);
@@ -2314,7 +2395,7 @@ class Database {
         console.error("[Excel Sync Async] Background compilation failed:", err);
         finish();
       }
-    }, 5000);
+    }, 60000); // Batch Excel rebuilds to at most once per minute (avoids 20MB cloning every 5s)
   }
 
   // --- Live Excel Compile Engine ---
@@ -2605,7 +2686,7 @@ class Database {
       let defaultOtHours = 0.0;
       if (isEmpOtEligible) {
         empLogs.forEach(log => {
-          if (log.status === 'completed' && log.otHours > 0) {
+          if ((log.status === 'completed' || log.workAssignments?.length && log.checkOut) && log.otHours > 0) {
             defaultOtHours += Number(log.otHours);
           }
         });
@@ -2722,11 +2803,68 @@ class Database {
   }
 
   // --- Welders Weekly Reports and Payroll Calculations ---
-  getWeldersWeeklyReportData(fridayDateStr, db = null) {
+  getPayrollWeekEndDate(dateStr) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return null;
+    const d = new Date(`${dateStr}T00:00:00Z`);
+    if (isNaN(d.getTime())) return null;
+    const holidays = this.read().holidays || [];
+    // Walk forward up to 7 days to find the payroll ending day:
+    // 1st/3rd/5th Saturday, or Friday immediately before a 2nd/4th Saturday.
+    for (let offset = 0; offset <= 7; offset++) {
+      const candidate = new Date(d.getTime());
+      candidate.setUTCDate(candidate.getUTCDate() + offset);
+      const dow = candidate.getUTCDay();
+      if (dow === 6) {
+        const satIndex = Math.ceil(candidate.getUTCDate() / 7);
+        if (satIndex % 2 || holidays.some(h => h.date === new Date(candidate.getTime()-86400000).toISOString().slice(0,10))) {
+          return candidate.toISOString().slice(0, 10);
+        }
+      } else if (dow === 5) {
+        const nextSat = new Date(candidate.getTime());
+        nextSat.setUTCDate(nextSat.getUTCDate() + 1);
+        const satIndex = Math.ceil(nextSat.getUTCDate() / 7);
+        if (!(satIndex % 2) && !holidays.some(h => h.date === candidate.toISOString().slice(0,10))) {
+          return candidate.toISOString().slice(0, 10);
+        }
+      }
+    }
+    return null;
+  }
+
+  getWeldersWeekEndDates(db = null) {
+    if (!db) db = this.read();
+    const todayStr = getLocalDateString();
+    const welderIds = new Set(
+      (db.employees || [])
+        .filter(e => e && e.status === 'active' && /welder/i.test([e.modeOfWork, e.designation].join(' ')))
+        .map(e => e.id)
+    );
+    const weekEnds = new Set();
+    (db.attendance || []).forEach(a => {
+      if (!a || !a.date || !/^\d{4}-\d{2}-\d{2}$/.test(a.date)) return;
+      // Ignore typoed future dates and ancient typo dates (< 2025-01-01)
+      if (a.date > todayStr || a.date < '2025-01-01') return;
+      // Only create weeks where at least one welder has a log, or any log exists in that week
+      if (welderIds.size > 0 && !welderIds.has(a.employeeId)) return;
+      const weekEnd = this.getPayrollWeekEndDate(a.date);
+      if (weekEnd) {
+        // Clamp only absurd far-future weekEnds (> today + 7 days)
+        const maxDate = new Date(`${todayStr}T00:00:00Z`);
+        maxDate.setUTCDate(maxDate.getUTCDate() + 7);
+        if (weekEnd <= maxDate.toISOString().slice(0, 10)) {
+          weekEnds.add(weekEnd);
+        }
+      }
+    });
+    return Array.from(weekEnds).sort((a, b) => b.localeCompare(a));
+  }
+
+  getWeldersWeeklyReportData(fridayDateStr, db = null, options = {}) {
     if (!db) db = this.read();
     const settings = this.getSettings();
+    const includeOfficeWelders = options.includeOffice !== false;
     
-    const fridayDate = new Date(fridayDateStr);
+    const fridayDate = new Date(`${fridayDateStr}T00:00:00Z`);
     const isSat = fridayDate.getUTCDay() === 6;
     const dayNames = isSat
       ? ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
@@ -2738,14 +2876,19 @@ class Database {
       datesOfWeek.push(d.toISOString().split('T')[0]);
     }
     
-    const welders = (db.employees || []).filter(e => e && e.modeOfWork && e.modeOfWork.toLowerCase().includes('welder'));
-    const attendanceLogs = db.attendance || [];
+    const welders = (db.employees || []).filter(e => {
+      if (!e || e.status !== 'active') return false;
+      const mode = String(e.modeOfWork || '').toLowerCase();
+      if (mode.includes('welder')) return true;
+      if (includeOfficeWelders && String(e.designation || '').toLowerCase().includes('welder')) return true;
+      return false;
+    });
+    const attendanceLogs = hybrid.payrollDays(db.attendance || []);
     
     return welders.map(welder => {
       const dailyDetails = [];
       let totalHours = 0;
       let totalPresentDays = 0;
-      let weeklyRegularWage = 0;
       let weeklyOtPay = 0;
       let weeklyTravelPay = 0;
       let totalOtHours = 0;
@@ -2753,7 +2896,7 @@ class Database {
       
       datesOfWeek.forEach((dateStr, index) => {
         const dayName = dayNames[index];
-        const log = attendanceLogs.find(a => a.employeeId === welder.id && a.date === dateStr);
+        const logs = attendanceLogs.filter(a => a && a.employeeId === welder.id && a.date === dateStr);
         
         let status = "ABSENT";
         let hours = 0;
@@ -2763,61 +2906,95 @@ class Database {
         let checkIn = "—";
         let checkOut = "—";
         
-        if (log) {
-          status = log.status.toUpperCase();
-          const isPresent = log.status === 'completed' || log.status === 'checked-in' || (log.status === 'late' && log.checkIn) || log.status === 'Late Check-in' || log.status === 'Early Check-out' || log.status === 'half-day leave';
-          
-          if (isPresent) {
-            totalPresentDays += 1;
-            hours = log.status === 'absent' || log.status === 'leave' ? 0.0 : Number((log.duration / 60).toFixed(2));
-            totalHours += hours;
-            
-            const isWeekEndingDay = isSat ? (dayName === "Saturday") : (dayName === "Friday");
-            // Overtime excluded on the week-ending day (Friday or Saturday)
-            const actualOtHours = isWeekEndingDay ? 0.0 : (Number(log.otHours) || 0.0);
-            otHours = actualOtHours;
-            
-            const dailyRate = Number(welder.dailyRate) || 0.0;
-            let F = 8.0;
-            const { shiftStart, shiftEnd } = this.getEmployeeShiftForDate(welder, log.date);
-            if (shiftStart && shiftEnd) {
-              try {
-                const [startH, startM] = shiftStart.split(':').map(Number);
-                const [endH, endM] = shiftEnd.split(':').map(Number);
-                let shiftMinutes = (endH * 60 + endM) - (startH * 60 + startM);
-                if (shiftMinutes < 0) shiftMinutes += 24 * 60;
-                const shiftHours = shiftMinutes / 60;
-                F = shiftHours >= 9.0 ? shiftHours - 1.0 : shiftHours;
-              } catch(e) {}
-            }
-            const hourlyRate = Number(welder.hourlyRate) || (F > 0 && dailyRate > 0 ? Number((dailyRate / F).toFixed(2)) : 0.0);
+        if (logs.length > 0) {
+          const presentStatuses = new Set(['completed', 'checked-in', 'Late Check-in', 'Early Check-out', 'half-day leave']);
+          let countedPresent = false;
+          let bestStatus = (logs[0].status || 'ABSENT').toUpperCase();
+          let earliestIn = null;
+          let latestOut = null;
+          let hasCheckedInOnly = false;
 
-            travelHours = Number(log.travelHours) || 0.0;
-            const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
-            const dayTravelPay = Number((travelHours * travelRatio * hourlyRate).toFixed(2));
+          const isWeekEndingDay = isSat ? (dayName === "Saturday") : (dayName === "Friday");
+          const dailyRate = Number(welder.dailyRate) || 0.0;
+          let F = 8.0;
+          const { shiftStart, shiftEnd } = this.getEmployeeShiftForDate(welder, dateStr);
+          if (shiftStart && shiftEnd) {
+            try {
+              const [startH, startM] = shiftStart.split(':').map(Number);
+              const [endH, endM] = shiftEnd.split(':').map(Number);
+              let shiftMinutes = (endH * 60 + endM) - (startH * 60 + startM);
+              if (shiftMinutes < 0) shiftMinutes += 24 * 60;
+              const shiftHours = shiftMinutes / 60;
+              F = shiftHours >= 9.0 ? shiftHours - 1.0 : shiftHours;
+            } catch (e) {}
+          }
+          const hourlyRate = Number(welder.hourlyRate) || (F > 0 && dailyRate > 0 ? Number((dailyRate / F).toFixed(2)) : 0.0);
+          const travelRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
+
+          logs.forEach(log => {
+            const logStatus = String(log.status || '');
+            const isPresent = presentStatuses.has(logStatus) || (logStatus === 'late' && Boolean(log.checkIn));
+            if (!isPresent) {
+              if (!countedPresent && logStatus) bestStatus = logStatus.toUpperCase();
+              return;
+            }
+            if (!countedPresent) {
+              countedPresent = true;
+              bestStatus = logStatus.toUpperCase();
+            }
+            const durationMins = Number(log.duration);
+            const dayHours = (logStatus === 'absent' || logStatus === 'leave' || !Number.isFinite(durationMins))
+              ? 0.0
+              : Number((durationMins / 60).toFixed(2));
+            hours += dayHours;
+            totalHours += dayHours;
+
+            const actualOtHours = isWeekEndingDay ? 0.0 : (Number(log.otHours) || 0.0);
+            otHours += actualOtHours;
+            totalOtHours += actualOtHours;
+
+            const dayTravelHours = Number(log.travelHours) || 0.0;
+            travelHours += dayTravelHours;
+            totalTravelHours += dayTravelHours;
+            const dayTravelPay = Number((dayTravelHours * travelRatio * hourlyRate).toFixed(2));
+            weeklyTravelPay += dayTravelPay;
 
             let dailyWage = 0.0;
             if (log.isManualOverride) {
               const manualWage = Number(log.calculatedWage) || 0.0;
               dailyWage = Math.max(0, Number((manualWage - dayTravelPay).toFixed(2)));
-              if (!isWeekEndingDay) {
-                const dailyOtHours = Number(log.otHours) || 0.0;
-                weeklyOtPay += Number((dailyOtHours * hourlyRate).toFixed(2));
+              if (!isWeekEndingDay && actualOtHours > 0) {
+                weeklyOtPay += Number((actualOtHours * hourlyRate).toFixed(2));
               }
             } else {
-              dailyWage = Number((hours * hourlyRate).toFixed(2));
-              if (!isWeekEndingDay && otHours > 0) {
-                weeklyOtPay += Number((otHours * hourlyRate).toFixed(2));
+              dailyWage = Number((dayHours * hourlyRate).toFixed(2));
+              if (!isWeekEndingDay && actualOtHours > 0) {
+                weeklyOtPay += Number((actualOtHours * hourlyRate).toFixed(2));
               }
             }
+            wage += dailyWage;
 
-            wage = dailyWage;
-            weeklyTravelPay += dayTravelPay;
-            totalOtHours += otHours;
-            totalTravelHours += travelHours;
-            
-            checkIn = log.checkIn ? new Date(log.checkIn).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : "—";
-            checkOut = log.checkOut ? new Date(log.checkOut).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : (log.status === 'checked-in' ? "Checked-In" : "—");
+            if (log.checkIn) {
+              const inDt = new Date(log.checkIn);
+              if (!isNaN(inDt.getTime()) && (!earliestIn || inDt < earliestIn)) earliestIn = inDt;
+            }
+            if (log.checkOut) {
+              const outDt = new Date(log.checkOut);
+              if (!isNaN(outDt.getTime()) && (!latestOut || outDt > latestOut)) latestOut = outDt;
+            } else if (logStatus === 'checked-in') {
+              hasCheckedInOnly = true;
+            }
+          });
+
+          status = bestStatus;
+          if (countedPresent) {
+            totalPresentDays += 1;
+            hours = Number(hours.toFixed(2));
+            otHours = Number(otHours.toFixed(2));
+            travelHours = Number(travelHours.toFixed(2));
+            wage = Number(wage.toFixed(2));
+            checkIn = earliestIn ? earliestIn.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : "—";
+            checkOut = latestOut ? latestOut.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : (hasCheckedInOnly ? "Checked-In" : "—");
           }
         }
         
@@ -2834,20 +3011,30 @@ class Database {
         });
       });
       
-      const totalWage = dailyDetails.reduce((sum, d) => sum + d.wage, 0);
+      const totalWage = dailyDetails.reduce((sum, d) => sum + (Number(d.wage) || 0), 0);
       const totalWeeklyEarnings = Number((totalWage + weeklyTravelPay).toFixed(2));
+      // Charge each monthly advance once, in the week containing month end.
+      const advancePaid = (db.payroll || []).reduce((sum, row) => {
+        if (row.employeeId !== welder.id || !row.salaryAdvance) return sum;
+        const [year, month] = row.month.split('-').map(Number);
+        const end = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+        return sum + (this.getPayrollWeekEndDate(end) === fridayDateStr ? Number(row.salaryAdvance) : 0);
+      }, 0);
+      const weeklyRegularWage = Number((totalWage - weeklyOtPay).toFixed(2));
       
       return {
+        advancePaid,
+        netPayable: Number((totalWeeklyEarnings - advancePaid).toFixed(2)),
         welderId: welder.userId,
         welderName: welder.name,
         dailyRate: welder.dailyRate,
         dailyDetails,
         totalHours: Number(totalHours.toFixed(2)),
         totalPresentDays,
-        weeklyRegularWage: Number((totalWage - weeklyOtPay).toFixed(2)),
+        weeklyRegularWage: Number.isFinite(weeklyRegularWage) ? weeklyRegularWage : 0,
         weeklyOtPay: Number(weeklyOtPay.toFixed(2)),
         weeklyTravelPay: Number(weeklyTravelPay.toFixed(2)),
-        totalWeeklyEarnings,
+        totalWeeklyEarnings: Number.isFinite(totalWeeklyEarnings) ? totalWeeklyEarnings : 0,
         modeOfWork: welder.modeOfWork || "—",
         company: welder.paymentMode || "—",
         totalOtHours: Number(totalOtHours.toFixed(2)),
@@ -2857,32 +3044,7 @@ class Database {
   }
 
   compileWeldersWeeklyReport(db) {
-    const uniqueDates = Array.from(new Set(db.attendance.map(a => a.date)));
-    const reportDates = [];
-    uniqueDates.forEach(dStr => {
-      try {
-        const d = new Date(dStr);
-        const dayOfWeek = d.getUTCDay();
-        if (dayOfWeek === 6) { // Saturday
-          const dateNum = d.getUTCDate();
-          const satIndex = Math.ceil(dateNum / 7);
-          if (satIndex === 1 || satIndex === 3 || satIndex === 5) {
-            reportDates.push(dStr);
-          }
-        } else if (dayOfWeek === 5) { // Friday
-          const nextSat = new Date(d.getTime());
-          nextSat.setUTCDate(nextSat.getUTCDate() + 1);
-          const dateNum = nextSat.getUTCDate();
-          const satIndex = Math.ceil(dateNum / 7);
-          if (satIndex !== 1 && satIndex !== 3 && satIndex !== 5) {
-            reportDates.push(dStr);
-          }
-        }
-      } catch (e) {}
-    });
-    
-    // De-duplicate and sort
-    const uniqueReportDates = Array.from(new Set(reportDates)).sort((a, b) => a.localeCompare(b));
+    const uniqueReportDates = this.getWeldersWeekEndDates(db).sort((a, b) => a.localeCompare(b));
     
     const rows = [];
     uniqueReportDates.forEach(fridayStr => {
@@ -2913,7 +3075,9 @@ class Database {
           "Weekly Regular Wage (₹)": w.weeklyRegularWage,
           "Weekly Overtime Pay (₹)": w.weeklyOtPay,
           "Weekly Travel Pay (₹)": w.weeklyTravelPay,
-          "Total Weekly Earnings (₹)": w.totalWeeklyEarnings
+          "Total Weekly Earnings (₹)": w.totalWeeklyEarnings,
+          "Advance Paid (₹)": w.advancePaid,
+          "Net Payable (₹)": w.netPayable
         });
       });
     });
@@ -3108,7 +3272,7 @@ class Database {
     }
 
     // 3. Match Employee
-    let emp = db.employees.find(e => e.phone && e.phone.replace(/\D/g, '') === senderPhone.replace(/\D/g, ''));
+    let emp = phones.unique(senderPhone, db.employees);
     
     // If not found by phone, try to match by parsed caption name
     if (caption) {
@@ -3291,7 +3455,7 @@ class Database {
     if (!db.selfies) return null;
     
     // Find closest employee
-    let emp = db.employees.find(e => e.phone && e.phone.replace(/\D/g, '') === senderPhone.replace(/\D/g, ''));
+    let emp = phones.unique(senderPhone, db.employees);
     const employeeId = emp ? emp.id : `unknown_${senderPhone}`;
     
     // Search selfies within last 5 minutes or next 5 minutes
