@@ -121,7 +121,7 @@ function startAttendanceRecheck({ database, resolveEmployeeFromFaceId, onResolve
     const existingPunch = record?.punches?.some(punch => punch.cameraEventId === id);
     if (!existingPunch) {
       const at = Date.parse(detection.timestamp);
-      if (archive && detection.eventType === 'entry' && !(at >= clock(date, 520) && at < entryDeadline(record, employee, date))) return;
+      if (archive && detection.eventType === 'entry' && !(at >= clock(date, 390) && at < entryDeadline(record, employee, date))) return;
       if (archive && detection.eventType === 'exit' && !(at >= exitEarliest(record, employee, date) && at < clock(date, 1110))) return;
       if (!candidate(record, employee, date, detection.eventType, at)) return;
       const updated = { ...record, punches: [...(record?.punches || [])], employeeId: employee.id, date, siteName: record?.siteName || event.siteName,
@@ -168,7 +168,7 @@ function startAttendanceRecheck({ database, resolveEmployeeFromFaceId, onResolve
     for (const employee of db.employees) {
       const record = findRecord(db, employee.id, date);
       const boundary = evening ? exitEarliest(record, employee, date) : entryDeadline(record, employee, date);
-      if (evening ? boundary < clock(date, 1110) : boundary > clock(date, 520)) eligible[employee.id] = boundary;
+      if (evening ? boundary < clock(date, 1110) : boundary > clock(date, 390)) eligible[employee.id] = boundary;
     }
     console.log(`[${period} review] Starting CPU review for`, date);
     const gates = await worker([], aliases, { date, eligible, direction });

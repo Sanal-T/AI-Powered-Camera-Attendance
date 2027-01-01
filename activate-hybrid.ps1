@@ -17,12 +17,12 @@ $health = 'http://127.0.0.1:3000/api/cctv/runtime-state'
 $log = Join-Path $PSScriptRoot 'backups\hybrid-activation.log'
 try {
     $before = Invoke-RestMethod -Uri $health -TimeoutSec 10
-    if (!$ForceRestart -and $before.hybridAttendance -and $before.phoneMatchDigits -eq 10) { Write-Host 'Hybrid attendance is already running.'; return }
+    if (!$ForceRestart -and $before.hybridAttendance -and $before.phoneMatchDigits -eq 10 -and $before.arrivalMonitoring -and $before.gateDwellVersion -eq 3) { Write-Host 'Hybrid attendance and camera monitoring are already running.'; return }
     if (!$before.employees -or !(Test-Path data/postgres-migrated) -or (Test-Path maintenance.lock)) {
         throw 'Attendance preflight failed.'
     }
     $server = Get-AttendanceServer
-    foreach ($file in 'database.js','parser.js','hybrid.js','public/phone-match.js','whatsapp.js','server.js') {
+    foreach ($file in 'database.js','parser.js','hybrid.js','public/phone-match.js','whatsapp.js','camera_health.js','gate.js','attendance_recheck.js','server.js') {
         & "$env:ProgramFiles\nodejs\node.exe" --check $file
         if ($LASTEXITCODE) { throw "Invalid JavaScript in $file" }
     }
@@ -35,7 +35,7 @@ try {
     for ($i=0; $i -lt 60; $i++) {
         Start-Sleep -Seconds 2
         try { $state = Invoke-RestMethod -Uri $health -TimeoutSec 4 } catch { continue }
-        if ($state.hybridAttendance -and $state.phoneMatchDigits -eq 10 -and $state.employees) {
+        if ($state.hybridAttendance -and $state.phoneMatchDigits -eq 10 -and $state.arrivalMonitoring -and $state.gateDwellVersion -eq 3 -and $state.employees) {
             Add-Content $log "$(Get-Date -Format o) Hybrid attendance online"
             Write-Host 'Hybrid attendance online.'
             return

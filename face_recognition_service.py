@@ -207,7 +207,7 @@ class FaceRecognitionModel:
         with self.onnx_lock:
             bboxes, kpss = detector.det_model.detect(proc_frame, max_num=0, metric='default')
         if bboxes is None or bboxes.shape[0] == 0:
-            return [], proc_frame
+            return [], frame
             
         faces = []
         for i in range(bboxes.shape[0]):
@@ -221,10 +221,16 @@ class FaceRecognitionModel:
             if det_score < 0.35 or bw < 16 or bh < 16:
                 continue
             
+            # Keep detection cheap, but align and recognize faces on the original camera pixels.
+            if proc_frame is not frame:
+                scale = np.array([w / proc_frame.shape[1], h / proc_frame.shape[0]], dtype=np.float32)
+                bbox = (bbox.reshape(2, 2) * scale).ravel()
+                if kps is not None:
+                    kps = kps * scale
             face = Face(bbox=bbox, kps=kps, det_score=det_score)
             faces.append(face)
             
-        return faces, proc_frame
+        return faces, frame
 
     def detect_face_in_pose_crop(self, frame: np.ndarray, pose: Dict) -> Tuple[Optional[Face], Optional[np.ndarray], Optional[np.ndarray]]:
         """Detect the best face inside a single person's upper-body crop.

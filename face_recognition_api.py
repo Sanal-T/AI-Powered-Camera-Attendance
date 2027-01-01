@@ -451,7 +451,7 @@ def cctv_status():
     try:
         import cctv_processor
         status = cctv_processor.get_cctv_status()
-        return jsonify({'success': True, 'cameras': status})
+        return jsonify({'success': True, 'cameras': status, 'gateDwellVersion': 3})
     except Exception as e:
         logger.error(f"Error getting CCTV status: {e}")
         return jsonify({'error': str(e)}), 500
@@ -503,7 +503,7 @@ def cctv_stream(camera_id):
                             if show_tracking:
                                 cctv_processor.draw_live_tracking_overlay(frame, proc)
                             if show_lines:
-                                cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
+                                cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type, getattr(proc, "punch_zone", None))
 
                 if frame is not None:
                     sh, sw = frame.shape[:2]
@@ -560,7 +560,7 @@ def cctv_snapshot(camera_id):
             if show_tracking:
                 cctv_processor.draw_live_tracking_overlay(frame, proc)
             if show_lines:
-                cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type)
+                cctv_processor.draw_gate_boundary_overlay(frame, proc.name, proc.event_type, getattr(proc, "punch_zone", None))
         
         if frame is not None:
             sh, sw = frame.shape[:2]

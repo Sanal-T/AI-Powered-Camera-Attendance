@@ -7,7 +7,7 @@
  * Wiring:
  *   - GPIO 25 -> 220 ohm resistor -> Green LED (+) -> GND
  *   - GPIO 26 -> 220 ohm resistor -> Red LED (+)   -> GND
- *   - GPIO 27 -> Active Piezo Buzzer (+)           -> GND
+ *   - GPIO 27 -> logic input on active buzzer driver module
  */
 
 #include <WiFi.h>
@@ -47,7 +47,15 @@ void pulseFail() {
 void handleTrigger() {
   String body = server.arg("plain");
   String q = server.arg("status");
-  if (q == "ok" || body.indexOf("recognized") >= 0) {
+  if (!q.length()) {
+    if (body.startsWith("{\"status\":\"recognized\"")) q = "ok";
+    else if (body.startsWith("{\"status\":\"unknown\"")) q = "fail";
+  }
+  if (q != "ok" && q != "fail") {
+    server.send(400, "text/plain", "Expected ok or fail");
+    return;
+  }
+  if (q == "ok") {
     server.send(200, "application/json", "{\"ok\":true,\"indicator\":\"green\"}");
     pulseSuccess();
   } else {
@@ -67,7 +75,7 @@ void setup() {
     Serial.print(".");
   }
   Serial.println("\nReady at IP: " + WiFi.localIP().toString());
-  server.on("/trigger", HTTP_ANY, handleTrigger);
+  server.on("/trigger", HTTP_POST, handleTrigger);
   server.on("/health", HTTP_GET, []() { server.send(200, "text/plain", "ok"); });
   server.begin();
 }

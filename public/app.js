@@ -1,3 +1,83 @@
+// Mount the shared navigation before page initialization and icon rendering.
+const navigation = document.querySelector('aside[data-navigation]');
+if (navigation) navigation.innerHTML = `
+      <div class="sidebar-brand" onclick="switchTab('dashboard')" style="cursor: pointer;">
+        <div class="brand-logo">
+          <img src="/logo.jpg" class="brand-logo-img" alt="Logo">
+        </div>
+        <div class="brand-text">
+          <h2>INTEREXT</h2>
+          <span>Attendance Panel</span>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" onclick="switchTab('dashboard')">
+          <i data-lucide="layout-dashboard"></i>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('logs')">
+          <i data-lucide="calendar-range"></i>
+          <span>Attendance Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('punches')">
+          <i data-lucide="fingerprint"></i>
+          <span>Punches Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('whatsapp')">
+          <i data-lucide="message-circle"></i>
+          <span>WhatsApp Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('travel')">
+          <i data-lucide="navigation"></i>
+          <span>Travel Time Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('profiles')">
+          <i data-lucide="user-circle"></i>
+          <span>Employee Profiles</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('employees')">
+          <i data-lucide="users"></i>
+          <span>Workers Registry</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('payroll')">
+          <i data-lucide="wallet"></i>
+          <span>Monthly Payroll</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('welders')">
+          <i data-lucide="file-spreadsheet"></i>
+          <span>Welders Weekly</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('camera')">
+          <i data-lucide="video"></i>
+          <span>Camera Attendance</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('unknown')">
+          <i data-lucide="shield-alert"></i>
+          <span>Unknown Visitors</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('sites')">
+          <i data-lucide="map-pin"></i>
+          <span>Work Sites</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('holidays')">
+          <i data-lucide="calendar"></i>
+          <span>Holiday Calendar</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('settings')">
+          <i data-lucide="sliders"></i>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="connection-pill status-disconnected" id="sidebar-status-pill">
+          <div class="status-indicator-ping"></div>
+          <span id="sidebar-status-text">Disconnected</span>
+        </div>
+      </div>
+    `;
+
 function toLocalISOString(date) {
   if (!date) return "";
   const tzOffset = date.getTimezoneOffset() * 60000;
@@ -437,6 +517,61 @@ document.addEventListener('DOMContentLoaded', async () => {
   else if (path === '/settings' || path.endsWith('/settings.html')) currentPage = 'settings';
   
   state.activeTab = currentPage;
+  if (['dashboard','camera','logs'].includes(currentPage)) {
+    if (currentPage==='logs' && location.hash==='#arrival-review') {
+      document.getElementById('log-filter-status').value='arrival-review';
+    }
+    const banner=document.createElement('section');
+    banner.hidden=true;
+    banner.setAttribute('role','alert');
+    banner.style.cssText='padding:16px 20px;margin-bottom:18px;border:1px solid currentColor;border-left-width:5px;border-radius:8px;line-height:1.6;overflow-wrap:anywhere';
+    document.getElementById('tab-'+currentPage).prepend(banner);
+    const refreshCoverage=async()=>{
+      let health;
+      try {
+        const response=await fetch('/api/attendance/camera-health',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+        if (response.status===404) {
+          banner.hidden=false;
+          banner.style.color='var(--color-primary)';
+          banner.textContent='Restart the attendance server to activate camera monitoring and arrival reviews.';
+          return;
+        }
+        if (!response.ok) throw Error();
+        health=await response.json();
+        if (!health.checkedAt || Date.now()-health.checkedAt>60000) throw Error();
+      } catch {
+        health={offline:['Unable to verify camera status']};
+      }
+      const offline=health.offline.length>0;
+      banner.hidden=!offline && !health.count;
+      if (banner.hidden) return;
+      banner.style.color=offline?'var(--color-danger, #ef4444)':'var(--color-primary)';
+      banner.style.background=offline?'rgba(239,68,68,.10)':'rgba(255,122,0,.09)';
+      const title=document.createElement('strong');
+      title.textContent=offline?'Camera coverage interrupted':'Morning camera outage · Review arrivals';
+      const description=document.createElement('div');
+      description.style.color='var(--text-primary)';
+      description.textContent=offline?health.offline.join(', ')+'. Check power, network and live feeds. Punches may be missing.':
+        'Entry coverage was incomplete today ('+health.window+' IST). Verify arrival times before payroll.';
+      banner.replaceChildren(title,description);
+      if (health.count) {
+        const link=document.createElement('a');
+        link.href='/logs#arrival-review';
+        link.style.cssText='color:inherit;font-weight:700;text-decoration:underline';
+        link.textContent='Review arrivals ('+health.count+')';
+        if (currentPage==='logs') link.onclick=e=>{
+          e.preventDefault();
+          document.getElementById('log-filter-status').value='arrival-review';
+          state.selectedRangeStart=state.selectedRangeEnd=null;
+          state.selectedFilterDate=new Date(Date.now()+330*60000).toISOString().slice(0,10);
+          loadAttendanceLogs();
+        };
+        banner.appendChild(link);
+      }
+    };
+    refreshCoverage();
+    setInterval(refreshCoverage,15000);
+  }
 
   // Sidebar active highlighting
   document.querySelectorAll('.nav-item').forEach(btn => btn.classList.remove('active'));
@@ -959,11 +1094,6 @@ function registerSocketEvents() {
     // Only refresh if already on the unknown tab and only silently
     if (state.activeTab === 'unknown') {
       refreshUnknownDetections();
-    }
-    const errChime = document.getElementById('sound-error');
-    if (errChime) {
-      errChime.currentTime = 0;
-      errChime.play().catch(() => {});
     }
     TransactionManager.showStatusToast("Unknown visitor detected on CCTV camera!", true);
   });
@@ -1520,6 +1650,7 @@ function isPresentAttendanceRow(row) {
 }
 
 function matchesAttendanceStatusFilter(row, statusFilter) {
+  if (statusFilter==='arrival-review') return !!row.arrivalReview;
   if (!statusFilter) return true;
   if (statusFilter === 'completed') {
     return isPresentAttendanceRow(row);
@@ -1761,6 +1892,24 @@ function renderAttendanceLogsTable(r) {
         </div>
       </td>
     `;
+    if (row.arrivalReview) {
+      const review=document.createElement('button');
+      review.className='btn btn-secondary';
+      review.style.cssText='display:block;margin-top:6px;color:var(--color-primary);border-color:currentColor;font-size:12px';
+      review.textContent='Review arrival';
+      review.title='Entry coverage gap · '+row.arrivalReview.window+' IST';
+      review.onclick=async()=>{
+        if (!confirm(row.employeeName+' · '+row.date+'\nEntry coverage gap '+row.arrivalReview.window+
+          ' IST.\nHave you verified the recorded arrival or absence? Mark reviewed to keep it unchanged. Cancel to edit attendance.')) return;
+        try {
+          const r=await fetch('/api/attendance/camera-review',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({date:row.date,employeeId:row.employeeId,version:row.arrivalReview.version})});
+          if (!r.ok) throw Error();
+        } catch { alert('Review not saved. Check that camera coverage has resumed and refresh the log.'); }
+        await loadAttendanceLogs();
+      };
+      tr.cells[2].appendChild(review);
+    }
     if (row.workAssignments?.length && !row.isManualOverride && row.status !== 'leave') showWorkday(tr.cells[4],row);
     tbody.appendChild(tr);
   });
@@ -1784,9 +1933,14 @@ function applyFiltersPunches() {
   }
   
   if (sourceFilter) {
-    filtered = filtered.filter(row => {
-      if (String(row.source || '').toLowerCase() === sourceFilter) return true;
-      return Array.isArray(row.punches) && row.punches.some(p => p && String(p.source || '').toLowerCase() === sourceFilter);
+    filtered = filtered.flatMap(row => {
+      const matches = source => String(source || '').toLowerCase() === sourceFilter;
+      if (!row.punches?.length) return matches(row.source) ? [row] : [];
+      const punches = row.punches.filter(p => p && matches(p.source || row.source))
+        .sort((a,b) => new Date(a.time) - new Date(b.time));
+      if (!punches.length) return [];
+      return [{ ...row, punches, checkIn: punches.find(p => p.type === 'in')?.time,
+        checkOut: punches.findLast(p => p.type === 'out')?.time }];
     });
   }
   
@@ -1892,13 +2046,13 @@ function renderPunchesTable(r) {
               tStr = new Date(p.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             } catch(e) {}
             const badgeClass = p.type === 'in' ? 'badge-blue' : 'badge-purple';
-            const srcStr = p.source ? ` [${p.source}]` : '';
+            const srcStr = p.source ? ` [${escapeHtml(p.source)}]` : '';
             return `
               <div class="punch-item" style="display: inline-flex; align-items: center; gap: 4px; margin-bottom: 2px;">
                 <span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 3px 6px; border-radius: 4px;" title="${escapeHtml(p.siteName)}">
                   <strong>#${idx + 1} ${p.type.toUpperCase()}:</strong> ${tStr}${srcStr}
                 </span>
-                <span style="font-size: 0.65rem; color: var(--text-tertiary);">(${p.siteName})</span>
+                <span style="font-size: 0.65rem; color: var(--text-tertiary);">${p.siteName ? '(' + escapeHtml(p.siteName) + ')' : ''}</span>
               </div>
             `;
           }).join('')}
@@ -1909,7 +2063,7 @@ function renderPunchesTable(r) {
     let sitesVisited = "—";
     if (row.punches && row.punches.length > 0) {
       const sites = [...new Set(row.punches.map(p => p.siteName).filter(Boolean))];
-      sitesVisited = sites.map(s => `<span class="badge badge-secondary" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px;">${s}</span>`).join(' ');
+      sitesVisited = sites.map(s => `<span class="badge badge-secondary" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px;">${escapeHtml(s)}</span>`).join(' ') || '—';
     } else if (row.siteName) {
       sitesVisited = `<span class="badge badge-secondary" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px;">${row.siteName}</span>`;
     }
@@ -3589,6 +3743,11 @@ function initProfilesTab() {
   // View selected employee profile
   if (state.selectedProfileEmpId) {
     viewEmployeeProfile(state.selectedProfileEmpId);
+    if (queryEmpId && urlParams.get('edit') === '1') {
+      urlParams.delete('edit');
+      history.replaceState(null, '', '?' + urlParams);
+      editEmployee(queryEmpId);
+    }
   } else {
     // Render empty state
     document.getElementById('profile-details-card').innerHTML = `
@@ -5091,6 +5250,7 @@ function scrollToExceptions() {
 // DATA ANALYTICS GRAPHICS (CHART.JS)
 // ==========================================================================
 function initCharts() {
+  if (typeof Chart === 'undefined') return; // Keep monitoring usable without the chart CDN.
   const isLight = document.documentElement.classList.contains('light-theme');
   // Chart.js global theme settings overrides
   Chart.defaults.color = isLight ? '#71717a' : '#a1a1aa';
@@ -5455,12 +5615,20 @@ window.setPayrollViewMode = function(mode) {
   table.classList.add(`payroll-view-${cleanMode}`);
   document.querySelectorAll('.payroll-mode-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === cleanMode);
+    btn.setAttribute('aria-pressed', btn.dataset.mode === cleanMode);
   });
   try { localStorage.setItem('payrollViewMode', cleanMode); } catch (_) {}
+  const labels = {3:'Employee', 8:'Days / Std', 10:'Rate', 11:'LOP · d', 13:'OT · h', 15:'Travel · h', 23:'Gross', 24:'Advance', 25:'Net pay'};
+  for (const [index, text] of Object.entries(labels)) {
+    const label = table.tHead.rows[0].cells[index-1].querySelector('.header-label');
+    label.dataset.original ||= label.textContent;
+    label.textContent = cleanMode === 'full' ? label.dataset.original : text;
+  }
+  table.querySelectorAll('.pay-details td').forEach(td => td.colSpan = payrollColumns(table));
   const footLabel = table.querySelector('tfoot tr td:first-child');
   if (footLabel) {
-    if (cleanMode === 'compact') footLabel.colSpan = 10;
-    else if (cleanMode === 'office') footLabel.colSpan = 18;
+    if (cleanMode === 'compact') footLabel.colSpan = 8;
+    else if (cleanMode === 'office') footLabel.colSpan = 12;
     else footLabel.colSpan = 24;
   }
 };
@@ -5498,6 +5666,10 @@ function applyFiltersPayroll() {
   let noMatchRow = document.getElementById('payroll-no-match-row');
   
   rows.forEach(tr => {
+    if (tr.classList.contains('pay-details')) {
+      tr.style.display = tr.previousElementSibling.style.display;
+      return;
+    }
     if (tr.id === 'payroll-no-match-row') return;
     if (tr.cells.length === 1 && tr.cells[0].colSpan > 10) return; // ignore loading spinner row
     
@@ -5576,6 +5748,72 @@ function applyFiltersPayroll() {
   updatePayrollTotalSum();
 }
 
+function payrollColumns(table) {
+  return table.classList.contains('payroll-view-full') ? 27 :
+    table.classList.contains('payroll-view-office') ? 14 : 10;
+}
+
+// Keep the original row as the only source for adjustments, filters and totals.
+function refreshPayrollSummary(tr) {
+  for (const index of [7,10,12,14]) {
+    tr.cells[index].dataset.summary = tr.cells[index+1].textContent.trim();
+  }
+  const details = tr.nextElementSibling;
+  if (!details?.classList.contains('pay-details')) return;
+  details.querySelectorAll('output').forEach(out => {
+    out.textContent = tr.cells[out.dataset.index].textContent.trim();
+  });
+}
+
+function togglePayrollDetails(button) {
+  const row = button.closest('tr');
+  const next = row.nextElementSibling;
+  const open = next?.classList.contains('pay-details');
+  button.setAttribute('aria-expanded', String(!open));
+  if (open) { next.remove(); return; }
+  const details = document.createElement('tr');
+  details.className = 'pay-details';
+  const cell = details.insertCell();
+  cell.colSpan = payrollColumns(row.closest('table'));
+  const panel = document.createElement('div');
+  cell.append(panel);
+  for (const [index, title] of [[16,'Extra days'],[18,'Missing days'],[20,'Holidays'],[3,'Basic'],[4,'DA'],[5,'Allowances'],[6,'Monthly'],[25,'Company']]) {
+    const label = document.createElement('label');
+    label.textContent = title;
+    const source = row.cells[index].querySelector('input');
+    if (source) {
+      const input = source.cloneNode();
+      input.removeAttribute('oninput');
+      input.value = source.value;
+      input.setAttribute('aria-label', title);
+      input.oninput = () => {
+        source.value = input.value;
+        recalculatePayrollRow(source);
+      };
+      label.append(input);
+    }
+    const output = document.createElement('output');
+    output.dataset.index = source ? index+1 : index;
+    label.append(output);
+    panel.append(label);
+  }
+  const link = document.createElement('a');
+  link.href = '/profiles?edit=1&employeeId=' + encodeURIComponent(row.dataset.empId);
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.className = 'btn btn-secondary btn-sm';
+  link.textContent = 'Edit profile';
+  panel.append(link);
+  if (row.cells[0].textContent.trim().toLowerCase() === 'office staff') {
+    const settings = link.cloneNode();
+    settings.href = '/settings#settings-basic-ratio';
+    settings.textContent = 'Company-wide salary split';
+    panel.append(settings);
+  }
+  row.after(details);
+  refreshPayrollSummary(row);
+}
+
 function renderPayrollTable(data) {
   const tbody = document.getElementById('payroll-table-body');
   if (!tbody) return;
@@ -5633,7 +5871,7 @@ function renderPayrollTable(data) {
       <td class="cell-allowances" data-val="${isDaily ? 0 : row.allowances}">${isDaily ? '—' : '₹' + row.allowances.toFixed(2)}</td>
       <td class="cell-actual-salary" data-val="${isDaily ? 0 : row.actualSalary}">${isDaily ? '—' : '₹' + row.actualSalary.toFixed(2)}</td>
       <td>
-        <input type="number" class="table-input input-std-working-days" value="${row.stdWorkingDays}" step="1" min="0" oninput="recalculatePayrollRow(this)">
+        <input type="number" required class="table-input input-std-working-days" value="${row.stdWorkingDays}" step="1" min="1" oninput="recalculatePayrollRow(this)">
       </td>
       <td class="cell-working-days" data-val="${row.workingDays}">${row.workingDays}</td>
       <td class="cell-daily-wages" data-val="${dailyRate}">₹${dailyRate.toFixed(2)}</td>
@@ -5669,11 +5907,17 @@ function renderPayrollTable(data) {
       <td class="cell-company"><strong>${row.company || "—"}</strong></td>
       <td>
         <div class="btn-actions-grid">
-          <button class="btn-table-action" onclick="editEmployee('${row.employeeId}')" title="Edit Employee Profile"><i data-lucide="edit-3" style="width: 14px; height: 14px;"></i></button>
+          <button class="btn-table-action" type="button" aria-expanded="false" onclick="togglePayrollDetails(this)" aria-label="Payroll details for ${escapeHtml(row.employeeName)}" title="Payroll details"><i data-lucide="chevron-down" style="width: 14px; height: 14px;"></i></button>
         </div>
       </td>
     `;
+    tr.cells[2].dataset.summary = [row.userId, row.modeOfWork].filter(Boolean).join(' · ');
+    for (const i of [7,10,12,14,16,18,20,23]) {
+      tr.cells[i].querySelector('input').setAttribute('aria-label',
+        tbody.closest('table').tHead.rows[0].cells[i].querySelector('.header-label').textContent);
+    }
     tbody.appendChild(tr);
+    refreshPayrollSummary(tr);
   });
   if (window.lucide) window.lucide.createIcons();
   updatePayrollTotalSum();
@@ -5683,6 +5927,7 @@ function recalculatePayrollRow(inputEl) {
   const tr = inputEl.closest('tr');
   if (!tr) return;
 
+  if (!tr.querySelector('.input-std-working-days').validity.valid) return;
   const modeOfWorkCell = tr.cells[0];
   const modeOfWork = modeOfWorkCell ? modeOfWorkCell.textContent.toLowerCase().trim() : '';
   const isOfficeStaff = modeOfWork === 'office staff';
@@ -5818,11 +6063,23 @@ function recalculatePayrollRow(inputEl) {
   updateCell('.cell-missing-days-amount', missingDaysAmount);
   updateCell('.cell-earned-salary', earnedSalary);
   updateCell('.cell-net-salary', netSalary);
+  refreshPayrollSummary(tr);
+  const details = tr.nextElementSibling;
+  if (details?.classList.contains('pay-details')) {
+    details.querySelectorAll('input').forEach((copy,i) => {
+      if (document.activeElement !== copy) copy.value = tr.cells[16+i*2].querySelector('input').value;
+    });
+  }
   
   updatePayrollTotalSum();
 }
 
 async function savePayrollAdjustments() {
+  const invalid = document.querySelector('#payroll-table-body tr[data-emp-id] .input-std-working-days:invalid');
+  if (invalid) {
+    alert('Check payroll inputs for ' + invalid.closest('tr').cells[2].textContent.trim() + '. ' + invalid.validationMessage);
+    return;
+  }
   const rows = document.querySelectorAll('#payroll-table-body tr');
   if (rows.length === 0) return;
 
@@ -7363,7 +7620,7 @@ async function captureAndRecognizeFace() {
   }
 }
 
-// Webcam Auto-Scanning Loops & Chimes
+// Webcam Auto-Scanning Loops & Visual Notifications
 let autoScanInterval = null;
 let lastScannedEmployee = null;
 let lastScanTime = 0;
@@ -7617,12 +7874,6 @@ function showFloatingNotification(employeeName, confidence, eventType) {
     toast.style.transform = 'translateX(0)';
   }, 100);
   
-  const chime = document.getElementById('sound-success');
-  if (chime) {
-    chime.currentTime = 0;
-    chime.play().catch(e => console.log('Audio chime delayed:', e));
-  }
-  
   setTimeout(() => {
     toast.style.transform = 'translateX(120%)';
     setTimeout(() => {
@@ -7803,7 +8054,7 @@ async function loadCctvCameras() {
         </div>
         ${previewHtml}
         <div style="font-size: 0.75rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px;">
-          <div style="text-overflow: ellipsis; overflow: hidden; white-space: nowrap;"><span style="color: var(--text-tertiary);">Source:</span> <code style="color: var(--color-primary);">${cam.source}</code></div>
+          <div style="text-overflow: ellipsis; overflow: hidden; white-space: nowrap;"><span style="color: var(--text-tertiary);">Source:</span> <code style="color: var(--color-primary);">${escapeHtml(String(cam.source || '').replace(/(\w+:\/\/)[^/]*@/, '$1').split(/[?#]/)[0])}</code></div>
           <div><span style="color: var(--text-tertiary);">Target Location:</span> ${siteName}</div>
           <div><span style="color: var(--text-tertiary);">Action Mode:</span> ${cam.eventType.toUpperCase()}${cam.invertDirection ? ' (Inverted)' : ''}</div>
         </div>
@@ -7824,6 +8075,14 @@ async function loadCctvCameras() {
 }
 
 let _editingPunchZone = [];
+
+// Snapshot coordinates (640 x 360). Preview only until the operator saves the camera.
+const floorZones = {
+  cctv_1782877973439_959769: [[243,303],[363,298],[372,345],[244,351]],
+  cctv_1782877974843_47964: [[143,294],[257,286],[285,317],[150,326]],
+  cctv_1781867453823_502241: [[254,278],[373,276],[376,306],[247,306]],
+  cctv_1781867453823_502242: [[232,325],[358,316],[363,346],[229,354]]
+};
 
 function _drawCctvZoneOverlay() {
   const canvas = document.getElementById('cctv-zone-canvas');
@@ -7860,20 +8119,32 @@ function _drawCctvZoneOverlay() {
   if (hint) {
     if (_editingPunchZone.length === 0) hint.textContent = 'No box drawn — camera uses legacy crossing line.';
     else if (_editingPunchZone.length < 4) hint.textContent = `${_editingPunchZone.length}/4 corners placed — click snapshot to add corner.`;
-    else hint.textContent = 'Stand-in-Box active (4 corners saved on Save Camera).';
+    else hint.textContent = 'Check the floor alignment and drag corners to adjust. Saving replaces crossing detection with the stop requirement.';
   }
 }
 
-window.handleCctvZoneClick = function(ev) {
-  const canvas = document.getElementById('cctv-zone-canvas');
-  if (!canvas) return;
-  if (_editingPunchZone.length >= 4) _editingPunchZone = [];
-  const rect = canvas.getBoundingClientRect();
-  const nx = Math.max(0, Math.min(1, Number(((ev.clientX - rect.left) / rect.width).toFixed(4))));
-  const ny = Math.max(0, Math.min(1, Number(((ev.clientY - rect.top) / rect.height).toFixed(4))));
-  _editingPunchZone.push([nx, ny]);
-  _drawCctvZoneOverlay();
-};
+const zoneCanvas = document.getElementById('cctv-zone-canvas');
+if (zoneCanvas) {
+  let corner=-1;
+  const moveCorner = ev => {
+    if (corner<0) return;
+    const rect=zoneCanvas.getBoundingClientRect();
+    const unit=value=>Math.min(1,Math.max(0,Number(value.toFixed(4))));
+    _editingPunchZone[corner]=[unit((ev.clientX-rect.left)/rect.width),unit((ev.clientY-rect.top)/rect.height)];
+    _drawCctvZoneOverlay();
+  };
+  zoneCanvas.onpointerdown=ev=>{
+    if (!ev.isPrimary || ev.button!==0) return;
+    const rect=zoneCanvas.getBoundingClientRect();
+    corner=_editingPunchZone.findIndex(([x,y])=>Math.hypot(rect.left+x*rect.width-ev.clientX,rect.top+y*rect.height-ev.clientY)<18);
+    if (corner<0 && _editingPunchZone.length===4) return;
+    if (corner<0) corner=_editingPunchZone.length;
+    zoneCanvas.setPointerCapture(ev.pointerId);
+    moveCorner(ev);
+  };
+  zoneCanvas.onpointermove=ev=>{if(ev.isPrimary)moveCorner(ev)};
+  zoneCanvas.onlostpointercapture=()=>{corner=-1};
+}
 
 window.clearCctvPunchZone = function() {
   _editingPunchZone = [];
@@ -7884,8 +8155,17 @@ window.refreshCctvZoneSnapshot = function() {
   const idVal = document.getElementById('cctv-id')?.value;
   const img = document.getElementById('cctv-zone-img');
   if (!img) return;
+  const preset = document.getElementById('cctv-floor-preset');
+  if (preset) {
+    preset.style.display = floorZones[idVal] ? 'inline-flex' : 'none';
+    preset.hidden = !floorZones[idVal];
+    preset.onclick = () => {
+      _editingPunchZone = floorZones[idVal].map(([x,y]) => [x/640,y/360]);
+      _drawCctvZoneOverlay();
+    };
+  }
   if (idVal) {
-    img.src = `/api/cctv/snapshot/${encodeURIComponent(idVal)}?max_width=640&quality=75&t=${Date.now()}`;
+    img.src = `/api/cctv/snapshot/${encodeURIComponent(idVal)}?max_width=640&show_tracking=0&quality=75&t=${Date.now()}`;
   } else {
     img.removeAttribute('src');
   }
@@ -7997,6 +8277,10 @@ async function handleCctvSubmit(event) {
       return;
     }
 
+    if (_editingPunchZone.length && _editingPunchZone.length !== 4) {
+      alert('Place all four corners in order around the floor marking or select Clear Box.');
+      return;
+    }
     const camera = {
       id: idVal || undefined,
       name: nameVal,
@@ -8005,14 +8289,14 @@ async function handleCctvSubmit(event) {
       eventType: eventTypeVal,
       status: statusVal,
       invertDirection: invertVal,
-      punchZone: _editingPunchZone.length >= 3 ? _editingPunchZone : null,
+      punchZone: _editingPunchZone.length === 4 ? _editingPunchZone : null,
       dwellSeconds: Number(document.getElementById('cctv-dwell-seconds')?.value || 1.0),
       requireFaceFacing: document.getElementById('cctv-require-face')?.checked !== false,
       onRecognizedUrl: (document.getElementById('cctv-webhook-ok')?.value || '').trim(),
       onUnknownUrl: (document.getElementById('cctv-webhook-fail')?.value || '').trim()
     };
 
-    console.log("[CCTV Submit] Submitting camera payload to server:", camera);
+
     const resp = await fetch('/api/cctv', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -142,6 +142,8 @@ def observe(model, frame, stamp, tracks, gate, source, offset):
         history[:] = [item for item in history if stamp-item[0] <= 2.5]
         if not track["crossing"] and crossed(track, cfg, w, h):
             track["crossing"] = (stamp, source, offset)
+            if gate == "Gate 1 Entry":
+                track["crossing_head"] = pose["head_point"]
         if track["crossing"] and stamp-track["crossing"][0] > 1.5:
             continue
         if vector is not None:
@@ -169,6 +171,50 @@ def decide(track, gate, matrix, ids):
         else:
             audit["reason"] = "identity uncertain at crossing"
     return audit
+
+
+def review_crossing(model, track, gate, matrix, ids):
+    event = decide(track, gate, matrix, ids)
+    if gate != "Gate 1 Entry" or event["reason"] not in (
+            "below employee threshold", "insufficient qualifying frames", "no distinct anchored face samples"):
+        return event
+
+    # Replay only this unresolved crossing at native frame rate. Keep the original timestamp.
+    stamp, path, offset = track["crossing"]
+    replay = []
+    cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not 1 <= fps <= 120:
+            return event
+        first = max(0, round((offset - 2.5) * fps))
+        if not cap.set(cv2.CAP_PROP_POS_FRAMES, first):
+            return event
+        for index in range(first, int((offset + 1.5) * fps) + 1):
+            if (index - first) % round(fps) == 0:
+                yield_to_live()
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame_height = frame.shape[0]
+            observe(model, frame, stamp + (index / fps - offset), replay, gate, path, index / fps)
+    except cv2.error:
+        return event
+    finally:
+        cap.release()
+
+    crossings = [t for t in replay if t["crossing"] and abs(t["crossing"][0] - stamp) <= .35]
+    if len(crossings) != 1:
+        return event
+    candidate = crossings[0]
+    if np.linalg.norm(np.subtract(candidate["crossing_head"], track["crossing_head"])) > .08 * frame_height:
+        return event
+    # Retain distinct original votes so replay cannot erase a conflicting identity.
+    samples = candidate["samples"]
+    for at, vector in track["samples"]:
+        if all(vector @ other < .995 for _, other in samples):
+            samples.append((at, vector))
+    return decide(dict(track, samples=samples), gate, matrix, ids)
 
 
 def scan(model, files, gate, start, matrix, ids, duration=1800, checkpoint=None):
@@ -207,7 +253,7 @@ def scan(model, files, gate, start, matrix, ids, duration=1800, checkpoint=None)
         for track in tracks[:]:
             if now-track["last"] > 1.0 or (track["crossing"] and now-track["crossing"][0] > 1.5):
                 if track["crossing"]:
-                    events.append(decide(track, gate, matrix, ids))
+                    events.append(review_crossing(model, track, gate, matrix, ids))
                 tracks.remove(track)
 
     for file_index, path in enumerate(files[first_index:], first_index):
@@ -279,8 +325,8 @@ def review(request):
     ids = [request["aliases"].get(k, "unmapped:"+k) for k in gallery]
     day = request["date"]
     evening = request.get("direction") == "exit"
-    start = datetime.fromisoformat(day+("T17:00:00" if evening else "T08:40:00")).replace(tzinfo=IST).timestamp()
-    duration = 5400 if evening else 1800
+    start = datetime.fromisoformat(day+("T17:00:00" if evening else "T06:30:00")).replace(tzinfo=IST).timestamp()
+    duration = 5400 if evening else 160 * 60
     period = "evening" if evening else "morning"
     role = "Exit" if evening else "Entry"
     reports = []

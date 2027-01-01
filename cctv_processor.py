@@ -1103,7 +1103,16 @@ class CCTVStreamProcessor(threading.Thread):
                       cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
             if hasattr(cv2, "CAP_PROP_N_THREADS"):
                 params.extend([cv2.CAP_PROP_N_THREADS, 2])
-            c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, params)
+            source = self.source
+            if source.lower().startswith(("rtsp://", "rtsps://")) and self.name.lower() in (
+                "gate 1 entry", "gate 1 exit", "gate 2 entry", "gate 2 exit"
+            ):
+                source = re.sub(r"([?&]subtype=)1(?=&|$)", r"\g<1>0", source)
+            c = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+            if source != self.source and not c.isOpened():
+                c.release()
+                logger.warning(f"[{self.name}] Main stream unavailable. Using configured stream.")
+                c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, params)
         return c
 
     def run(self):
@@ -2138,38 +2147,74 @@ class CCTVStreamProcessor(threading.Thread):
 
         return curr_dist < prev_dist and curr_dist < 80.0
 
-    def _evaluate_custom_punch_zone(self, w, h, track, curr_leg, now):
-        """Stand-in-Box dwell logic for Entry & Exit: trigger once after dwelling inside configured polygon."""
+    @staticmethod
+    def _zone_facing(face):
+        # Five facial landmarks: reject profiles and missing landmarks.
+        kps = getattr(face, "kps", None)
+        if kps is None or len(kps) < 5:
+            return False
+        left, right, nose, mouth_l, mouth_r = np.asarray(kps[:5], dtype=float)
+        eyes = right - left
+        span = float(eyes @ eyes)
+        if span < 16:
+            return False
+        center = float((nose - left) @ eyes) / span
+        return .24 <= center <= .76 and (left[1]+right[1])/2 < nose[1] < (mouth_l[1]+mouth_r[1])/2
+
+    def _signal_retry(self):
+        # Never enqueue a delayed red light or create attendance for a failed read.
+        try:
+            requests.post(f"{self.node_server}/api/cctv/box-retry",
+                          json={"cameraId": self.camera_id}, timeout=1)
+        except requests.RequestException as error:
+            logger.warning("[%s] Gate retry indicator unavailable: %s", self.name, error)
+
+    def _evaluate_custom_punch_zone(self, w, h, track, curr_leg, now, det):
+        """Count only distinct, recent identity votes gathered inside the marked zone."""
         zone = getattr(self, "punch_zone", None)
-        if not zone or not isinstance(zone, list) or len(zone) < 3:
-            return None  # Not configured — fall back to legacy gate rules
-        poly_px = np.array(
-            [[int(float(pt[0]) * w), int(float(pt[1]) * h)] for pt in zone],
-            dtype=np.float32
-        )
-        inside = cv2.pointPolygonTest(poly_px, (float(curr_leg[0]), float(curr_leg[1])), False) >= 0
-        if inside:
-            track["zone_leave_ts"] = None
-            if track.get("zone_punched", False):
-                return False, None
-            if track.get("zone_enter_ts") is None:
-                track["zone_enter_ts"] = now
-            dwell = now - float(track["zone_enter_ts"])
-            min_dwell = max(0.2, float(getattr(self, "dwell_seconds", 1.0) or 1.0))
-            need_face = bool(getattr(self, "require_face_facing", True))
-            if dwell >= min_dwell and (not need_face or track.get("has_real_face", False)):
-                track["zone_punched"] = True
-                return True, (int(curr_leg[0]), int(curr_leg[1]))
+        if not zone:
+            return None
+        poly = np.asarray(zone, dtype=np.float32) * np.array([w,h],dtype=np.float32)
+        # A face-only estimate cannot establish foot placement. Pose supplies
+        # visible ankles or the bottom of the person's bounding box.
+        inside = det.get("pose_body") and cv2.pointPolygonTest(
+            poly, (float(curr_leg[0]),float(curr_leg[1])), False) >= 0
+        last = track.get("zone_seen",now)
+        if not inside or now-last > .75:
+            track.pop("zone_enter_ts",None)
+            track.pop("zone_votes",None)
+        if not inside:
+            if det.get("pose_body") and now-last >= .5:
+                track["zone_retry"] = False
+                track["zone_punched"] = False
+                track["confirmed"] = False
             return False, None
-        else:
-            track["zone_enter_ts"] = None
-            if track.get("zone_punched", False):
-                if track.get("zone_leave_ts") is None:
-                    track["zone_leave_ts"] = now
-                elif now - float(track["zone_leave_ts"]) >= 2.0:
-                    track["zone_punched"] = False
-                    track["zone_leave_ts"] = None
+        track["zone_seen"] = now
+        if track.get("zone_punched"):
             return False, None
+        entered = track.setdefault("zone_enter_ts",now)
+        votes = track.setdefault("zone_votes",[])
+        face = det.get("face_obj")
+        match = det.get("best_match")
+        score = det.get("best_score",0)
+        facing = not self.require_face_facing or self._zone_facing(face)
+        if face is not None and facing and match and score >= self.threshold:
+            identity = self._canonical_emp_id(match)
+            if votes and votes[-1][1] != identity:
+                votes.clear()
+                track["zone_enter_ts"] = entered = now
+            if not votes or now > votes[-1][0]:
+                votes.append((now,identity))
+        votes[:] = [vote for vote in votes if now-vote[0] <= max(1., self.dwell_seconds)]
+        if (now-entered < self.dwell_seconds or len(votes)<2 or now-votes[-1][0]>.5
+                or not track.get("best_emp_id") or track.get("best_confidence",0)<self.threshold
+                or votes[-1][1]!=self._canonical_emp_id(track["best_emp_id"])):
+            if now-entered >= self.dwell_seconds + .75 and not track.get("zone_retry"):
+                track["zone_retry"] = True
+                threading.Thread(target=self._signal_retry, daemon=True).start()
+            return False, None
+        track["zone_punched"] = True
+        return True, (int(curr_leg[0]),int(curr_leg[1]))
 
     def _evaluate_gate2_exit(self, w, h, track, curr_leg, is_fallback=False):
         """Evaluate directional exit crossing for Gate 2 Exit: must exit door and step through foot zone (0.2875..0.6125, 0.8741..0.9852)."""
@@ -2211,6 +2256,8 @@ class CCTVStreamProcessor(threading.Thread):
     def check_fallback_trajectory(self, tid, frame, is_expiring=False):
         """Fallback: confirm a crossing if the person showed clear directional movement
         within the designated door zone, using their original start coordinate to support partial tracks."""
+        if getattr(self, "punch_zone", None):
+            return  # Never bypass box dwell on track expiry.
         track = self.tracks[tid]
         has_emp = bool(track.get("best_emp_id") and track.get("best_confidence", 0.0) >= self.threshold)
         if len(track["centroids"]) < 2 and not has_emp:
@@ -2479,6 +2526,19 @@ class CCTVStreamProcessor(threading.Thread):
             small_face_ok = (not is_small_face) or (track["rec_attempts"] < 6) or (track["frames_active"] % 3 == 0)
             stagnant_throttle = (not is_unidentified) or (track["rec_attempts"] < 10) or is_closer_unidentified or (track["frames_active"] % 4 == 0)
             should_recognize = (within_cap and small_face_ok and stagnant_throttle and w_box >= 22 and h_box >= 22 and (is_unidentified or is_clearer_view))
+            # A clear Gate 1 face can last only 0.2 seconds around the crossing.
+            if (self.name.lower() == "gate 1 entry" and is_unidentified and not is_small_face
+                    and det["liveness"] and track["total_rec_attempts"] < 45):
+                height, width = frame.shape[:2] if frame is not None else (720, 1280)
+                line = _CAMERA_PUNCH_BOXES["gate 1 entry"]["line_norm"]
+                x, y = curr_leg
+                crossed_at = track.get("crossing_time")
+                if crossed_at:
+                    near_line = 0 <= now - crossed_at <= 1.5
+                else:
+                    near_line = (line[0][0] <= x / width <= line[1][0]
+                                 and abs(y - _line_y_at_x(line, width, height, x)) <= .10 * height)
+                should_recognize = should_recognize or near_line
             best_sharpness = track.get("attempted_face_sharpness", 0.0)
             # Reserve a few attempts for a sharper view after the regular attempts run out.
             retry_clear_face = (
@@ -2488,6 +2548,11 @@ class CCTVStreamProcessor(threading.Thread):
             if retry_clear_face and not should_recognize:
                 track["clear_face_retries"] = track.get("clear_face_retries", 0) + 1
             
+            if (getattr(self, "punch_zone", None) and "zone_enter_ts" in track
+                    and not track.get("zone_punched") and not is_small_face
+                    and now-track.get("zone_attempt",0) >= .18):
+                should_recognize = True
+                track["zone_attempt"] = now
             if should_recognize or retry_clear_face:
                 track["rec_attempts"] += 1
                 track["total_rec_attempts"] += 1
@@ -2656,7 +2721,7 @@ class CCTVStreamProcessor(threading.Thread):
 
             # ── 0. CUSTOM STAND-IN-BOX ZONE (Entry & Exit) — takes priority when configured ──
             _pz = getattr(self, "punch_zone", None)
-            custom_res = self._evaluate_custom_punch_zone(w, h, track, curr_leg, now) if (isinstance(_pz, list) and len(_pz) >= 3) else None
+            custom_res = self._evaluate_custom_punch_zone(w, h, track, curr_leg, now, det) if (isinstance(_pz, list) and len(_pz) >= 3) else None
             if isinstance(custom_res, tuple) and len(custom_res) == 2:
                 in_box_ok, box_pt = custom_res
                 if in_box_ok:
@@ -2724,7 +2789,7 @@ class CCTVStreamProcessor(threading.Thread):
                     crossing_dir = "exit" if is_entry_cam else "entry"
 
             if crossed:
-                if self.invert_direction and crossing_dir in ["entry", "exit"]:
+                if not _pz and self.invert_direction and crossing_dir in ["entry", "exit"]:
                     crossing_dir = "exit" if crossing_dir == "entry" else "entry"
                 if not self._is_direction_allowed(crossing_dir):
                     logger.info(f"[{self.name}] [Role Guard] Ignoring '{crossing_dir}' crossing on '{self._get_camera_role()}'-only camera (track {tid}).")
@@ -3234,12 +3299,13 @@ def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=
             # Check if camera is alive and configuration parameters match (compare clamped threshold!)
             if (existing.running and existing.is_alive() and
                 existing.source == source and
-                existing.name == name and
+                existing.name == name and existing.event_type == event_type and existing.site_name == site_name and
                 abs(existing.threshold - effective_threshold) < 1e-6 and
                 existing.invert_direction == invert_direction and
                 getattr(existing, '_y_line_percent', None) == y_line_percent and
                 getattr(existing, 'ignore_roi', None) == (ignore_roi or []) and
                 getattr(existing, 'punch_zone', None) == (punch_zone or None) and
+                existing.require_face_facing == bool(require_face_facing) and
                 abs(float(getattr(existing, 'dwell_seconds', 1.0)) - float(dwell_seconds or 1.0)) < 1e-6):
                 logger.info(f"Camera thread {camera_id} is already running with identical configuration. Skipping restart.")
                 return True

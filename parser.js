@@ -452,6 +452,41 @@ class AttendanceParser {
     return 'second';
   }
 
+  // Resolve subjects before fuzzy spelling correction or supervisor rules.
+  parseLeave(text, rawSender, timestamp, employees) {
+    const half = this.detectIsHalfDayLeave(text);
+    const action = half ? 'half-day-leave' : 'leave';
+    const period = half ? this.detectHalfDayPeriod(text) : null;
+    const dates = extractTargetDates(text, timestamp);
+    // Never apply multiple people's separate dates to every name.
+    const invalid = /\b(?:cancel(?:led)?|not on leave|no leave|instead|except)\b|\?/i.test(text)
+      || (text.match(/\bleave\b/gi) || []).length > 1;
+    const subject = text
+      .replace(/\b(?:due to|because|as i have)\b[^\n]*/gi, '')
+      .replace(/\b(?:not coming|will not come|unable to come|not feeling well|not well|taking rest|not available)\b/gi,' ')
+      .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g,' ')
+      .replace(/\b(?:today|tomorrow|tmrw|tmrow|yesterday|innu|nale|innale|morning|afternoon|evening|first|second|1st|2nd|half|day|session|full|casual|sick|medical|hospital|personal|annual|fever|unwell|absent|leave|off|cl|sl|pl|el|varilla|aanu|aane)\b/gi,' ')
+      .replace(/\b(?:is|are|am|on|will|be|taking|take|need|for|the|in|a|an|please|sir|mr|mrs|ms)\b/gi,' ')
+      .replace(/[*():-]/g,' ').replace(/[ \t]+/g,' ').trim();
+    const names = subject.split(/\band\b|[&,\n+]/i).map(s=>s.trim().replace(/^\.+|\.+$/g,'')).filter(Boolean);
+    const explicit = names.filter(n=>!/^(?:i|i['’]m|me|my|njan)$/i.test(n));
+    const items = [];
+    for (const name of explicit.length ? explicit : ['']) {
+      const matches = name ? hybrid.candidates(name,employees) : [phones.unique(rawSender,employees)].filter(Boolean);
+      const employee = matches.length === 1 ? matches[0] : null;
+      const reason = invalid ? 'Review leave wording' : employee ? '' :
+        !name ? 'Sender missing or shared' : matches.length ? 'Ambiguous employee name' : 'Unknown employee name';
+      for (const leaveDate of dates) {
+        const reportKey = ['leave',leaveDate,action,period,employee?.id || name.toLowerCase()].join('|');
+        if (items.some(i=>i.reportKey===reportKey)) continue;
+        items.push({isSuccess:!reason,reason,rawSender,leaveDate,reportKey,halfDayPeriod:period,
+          extractedAction:action,extractedName:employee?.name || name,matchedEmployeeId:employee?.id || null,
+          extractedSite:'—',isList:false});
+      }
+    }
+    return items.length===1 ? items[0] : {isList:true,items,rawSender,isSuccess:items.every(i=>i.isSuccess)};
+  }
+
   // Parse a single text line/message
   parseSingleLine(cleanLine, dateStr = null, defaultSiteObj = null, rawSender = "", messageTimestamp = null) {
     const isHalfDayLeave = this.detectIsHalfDayLeave(cleanLine);
@@ -1243,6 +1278,11 @@ class AttendanceParser {
     const employees = (database.getEmployees() || []).filter(e => e && e.status === 'active');
     const sites = (database.getSites() || []).filter(s => s && s.name);
     const correctedText = preprocessedText.replace(/\b[a-zA-Z]+\b/g, match => spellCorrectWord(match, employees, sites));
+    const leaveText = preprocessedText.replace(/\b(?:leav|leve|laeve|leves|leavs)\b/gi,'leave');
+    if (/\b(?:leave|absent|cl|sl|pl|el|varilla|day off|taking off|sick|unwell|fever|not coming|will not come|unable to come|not feeling well|not well|taking rest|not available)\b/i.test(leaveText)
+        && this.detectIsLeave(leaveText)) {
+      return this.parseLeave(leaveText,senderPhone,messageTimestamp,employees);
+    }
 
     // Split into individual clean lines (preserve blanks for group detection)
     const allRawLines = correctedText.split(/\r?\n/).map(l => l.trim());

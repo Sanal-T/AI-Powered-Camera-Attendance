@@ -17,14 +17,15 @@
   function senderInfo(item) {
     const id = JSON.stringify([item.sender,item.senderJid]);
     if (senders.has(id)) return senders.get(id);
+    const lid = whatsappPhones.lidOf(item.sender, item.senderJid);
     const phone = whatsappPhones.key(item.sender, item.senderJid);
     if (!state.employees.length) return {phone,label:'Directory unavailable'};
     const owners = whatsappPhones.matches(item.sender, state.employees, item.senderJid);
     const active = owners.filter(e => e.status === 'active');
     const employee = active.length === 1 ? active[0] : null;
     const label = employee?.name || (active.length > 1 ? 'Shared number' :
-      owners.length ? 'Inactive employee' : phone ? 'Phone not registered' : 'Phone unavailable');
-    const info = {phone,label,employee,canLink:!!phone && !owners.length};
+      owners.length ? 'Inactive employee' : phone ? 'Phone not registered' : lid ? 'Unregistered WhatsApp ID' : 'Phone unavailable');
+    const info = {phone,lid,label,employee,canLink:!!(phone || lid) && !owners.length};
     senders.set(id,info);
     return info;
   }
@@ -100,7 +101,7 @@
     const person = cell(row, '');
     if (pending) {
       const sender = senderInfo(item);
-      cell(person, sender.phone || item.senderNameHint || 'Unknown sender', '', 'strong');
+      cell(person, sender.phone || item.senderNameHint || (sender.lid ? 'ID ' + sender.lid : 'Unknown sender'), '', 'strong');
       cell(person, sender.label, '', 'small');
       cell(row, item.assignment ? [item.extractedName,item.extractedSite,item.assignment.workDate].join(' · ') : item.messageText, 'wa-message');
       cell(row, item.reason, 'wa-reason');
@@ -174,7 +175,7 @@
     form.reset();
     el('problem').hidden = true;
     const sender = senderInfo(item);
-    el('original').textContent = [sender.label, sender.phone || item.senderNameHint || item.sender,item.messageText,item.reason].join('\n');
+    el('original').textContent = [sender.label, sender.phone || item.senderNameHint || sender.lid || item.sender,item.messageText,item.reason].join('\n');
     const employees = state.employees.filter(e => e.status !== 'inactive').sort((a,b)=>a.name.localeCompare(b.name));
     fields.employeeId.replaceChildren(new Option('Select employee',''), ...employees.map(e=>new Option(e.name + ' · ' + (e.userId || e.id),e.id)));
     fields.siteId.replaceChildren(new Option('Select site',''), ...state.sites.map(s=>new Option(s.name,s.id)));
@@ -183,7 +184,11 @@
     };
     fields.date.value = day(new Date(item.timestamp));
     fields.action.value = ['in','out'].includes(item.extractedAction) ? item.extractedAction : '';
-    fields.linkSenderPhone.disabled = !sender.canLink;
+    fields.linkSenderPhone.disabled = !!item.assignment || !sender.canLink;
+    fields.linkSenderPhone.onchange = () => {
+      form.querySelector('[type=submit]').textContent = fields.linkSenderPhone.checked ?
+        'Assign & save sender' : 'Save punch';
+    };
     // A bare time can be a self-report. Never preselect a supervisor for a named worker.
     const clock = String(item.messageText || '').trim().match(/^(\d{1,2}):([0-5]\d)\s*(am|pm)?$/i);
     if (!item.assignment && clock && sender.employee) {
@@ -204,7 +209,7 @@
     fields.action.onchange();
     const job = item.assignment;
     for (const name of ['date','time','action','siteId','linkSenderPhone']) {
-      fields[name].closest('label').hidden = !!job;
+      fields[name].closest('label').hidden = !!job || (name === 'linkSenderPhone' && !sender.canLink);
       if (name !== 'linkSenderPhone') fields[name].disabled = !!job;
     }
     el('review-title').textContent = job ? 'Review site shift' : 'Resolve message';
@@ -247,7 +252,8 @@
       el('problem').hidden = false;
     } finally {
       saving = submit.disabled = el('cancel').disabled = false;
-      submit.textContent = selected.assignment ? 'Save shift' : 'Save punch';
+      if (selected.assignment) submit.textContent = 'Save shift';
+      else fields.linkSenderPhone.onchange();
     }
   };
   document.addEventListener('keydown', event => {

@@ -4393,70 +4393,35 @@ span.flatpickr-weekday {
 #payroll-table.payroll-view-full {
   min-width: 3100px;
 }
-/* Compact: show User ID, Employee Name, Days Worked, Daily Wages, OT Hrs/Amt, Travel Hrs/Amt, Gross, Advance, Net Payable, Actions */
-#payroll-table.payroll-view-compact th:nth-child(1),
-#payroll-table.payroll-view-compact td:nth-child(1),
-#payroll-table.payroll-view-compact th:nth-child(4),
-#payroll-table.payroll-view-compact td:nth-child(4),
-#payroll-table.payroll-view-compact th:nth-child(5),
-#payroll-table.payroll-view-compact td:nth-child(5),
-#payroll-table.payroll-view-compact th:nth-child(6),
-#payroll-table.payroll-view-compact td:nth-child(6),
-#payroll-table.payroll-view-compact th:nth-child(7),
-#payroll-table.payroll-view-compact td:nth-child(7),
-#payroll-table.payroll-view-compact th:nth-child(8),
-#payroll-table.payroll-view-compact td:nth-child(8),
-#payroll-table.payroll-view-compact th:nth-child(11),
-#payroll-table.payroll-view-compact td:nth-child(11),
-#payroll-table.payroll-view-compact th:nth-child(12),
-#payroll-table.payroll-view-compact td:nth-child(12),
-#payroll-table.payroll-view-compact th:nth-child(17),
-#payroll-table.payroll-view-compact td:nth-child(17),
-#payroll-table.payroll-view-compact th:nth-child(18),
-#payroll-table.payroll-view-compact td:nth-child(18),
-#payroll-table.payroll-view-compact th:nth-child(19),
-#payroll-table.payroll-view-compact td:nth-child(19),
-#payroll-table.payroll-view-compact th:nth-child(20),
-#payroll-table.payroll-view-compact td:nth-child(20),
-#payroll-table.payroll-view-compact th:nth-child(21),
-#payroll-table.payroll-view-compact td:nth-child(21),
-#payroll-table.payroll-view-compact th:nth-child(22),
-#payroll-table.payroll-view-compact td:nth-child(22),
-#payroll-table.payroll-view-compact th:nth-child(26),
-#payroll-table.payroll-view-compact td:nth-child(26) {
-  display: none;
+
+#payroll-table:not(.payroll-view-full) :is(thead tr, tr[data-emp-id]) > :is(
+  :nth-child(1),:nth-child(2),:nth-child(9),:nth-child(12),:nth-child(14),:nth-child(16),
+  :nth-child(n+17):nth-child(-n+22),:nth-child(26)),
+#payroll-table.payroll-view-compact :is(thead tr, tr[data-emp-id]) > :nth-child(n+4):nth-child(-n+7),
+#payroll-table:not(.payroll-view-full) tfoot td:last-child { display:none }
+#payroll-table:not(.payroll-view-full) :is(th,td) {
+  padding:10px 7px; width:auto !important; font-variant-numeric:tabular-nums;
 }
-/* Office Split: hide zero-usage Extra/Missing/Holidays and Company */
-#payroll-table.payroll-view-office th:nth-child(17),
-#payroll-table.payroll-view-office td:nth-child(17),
-#payroll-table.payroll-view-office th:nth-child(18),
-#payroll-table.payroll-view-office td:nth-child(18),
-#payroll-table.payroll-view-office th:nth-child(19),
-#payroll-table.payroll-view-office td:nth-child(19),
-#payroll-table.payroll-view-office th:nth-child(20),
-#payroll-table.payroll-view-office td:nth-child(20),
-#payroll-table.payroll-view-office th:nth-child(21),
-#payroll-table.payroll-view-office td:nth-child(21),
-#payroll-table.payroll-view-office th:nth-child(22),
-#payroll-table.payroll-view-office td:nth-child(22),
-#payroll-table.payroll-view-office th:nth-child(26),
-#payroll-table.payroll-view-office td:nth-child(26) {
-  display: none;
+#payroll-table:not(.payroll-view-full) th { font-size:.72rem; letter-spacing:0; text-transform:none }
+#payroll-table:not(.payroll-view-full) .header-cell-wrapper { gap:3px }
+#payroll-table:not(.payroll-view-full) .table-input { min-width:54px; max-width:88px; height:29px; background:var(--bg-tertiary) }
+#payroll-table:not(.payroll-view-full) td[data-summary]::after {
+  display:block; content:attr(data-summary); color:var(--text-secondary); font-size:.76rem; margin-top:4px;
 }
-/* Do not hide tfoot total cells accidentally */
-#payroll-table.payroll-view-compact tfoot td,
-#payroll-table.payroll-view-office tfoot td {
-  display: table-cell;
+#payroll-table:not(.payroll-view-full) td:nth-child(8)::after { display:none }
+#payroll-table:not(.payroll-view-full) td:nth-child(8)::before {
+  display:block; content:attr(data-summary) ' worked'; margin-bottom:4px; font-size:.76rem;
 }
-/* Sticky Employee Name column for wide sheets */
-#payroll-table thead th:nth-child(3),
-#payroll-table tbody td:nth-child(3) {
-  position: sticky;
-  left: 0;
-  z-index: 4;
-  background: var(--bg-card, #111827);
-  box-shadow: 2px 0 6px rgba(0, 0, 0, 0.18);
+#payroll-table thead th:nth-child(3), #payroll-table tr[data-emp-id] td:nth-child(3) {
+  position:sticky; left:0; z-index:2; background:var(--bg-secondary);
+  box-shadow:2px 0 6px rgba(0,0,0,.18); min-width:145px; max-width:215px; white-space:normal;
 }
-#payroll-table thead th:nth-child(3) {
-  z-index: 6;
+#payroll-table thead th:nth-child(3) { z-index:6 }
+#payroll-table .pay-details td { padding:0; background:var(--bg-secondary); white-space:normal }
+.pay-details td > div {
+  display:flex; flex-wrap:wrap; align-items:center; gap:18px; padding:16px; border-left:3px solid var(--color-primary);
+  position:sticky; left:0; max-width:min(100%, 100vw - 130px);
 }
+.pay-details label { display:grid; gap:5px; color:var(--text-tertiary); font-size:.76rem }
+.pay-details output { color:var(--text-primary); font-weight:600 }
+#payroll-table button[aria-expanded=true] { color:var(--color-primary); transform:rotate(180deg) }

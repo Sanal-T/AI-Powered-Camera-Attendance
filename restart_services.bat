@@ -1,12 +1,9 @@
 @echo off
-echo ========================================================
-echo   Restarting Attendance Services to apply updates...
-echo ========================================================
-echo.
-echo Stopping old Python service...
-taskkill /F /IM python.exe
-echo.
-echo [OK] Old service stopped.
-echo The supervisor will automatically start the new YOLO11 service in 5 seconds.
-timeout /t 4 /nobreak >nul
-exit
+echo Restarting supervised attendance services. Camera capture will pause briefly.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0restart-attendance.ps1"
+if errorlevel 1 (
+    echo Restart incomplete. Check messages above.
+    pause
+    exit /b 1
+)
+timeout /t 8 /nobreak >nul

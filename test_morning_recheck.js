@@ -31,7 +31,7 @@ test('09:30 IST archive sweep preserves subsequent punches and runs once', async
   const worker = async (_, aliases, request) => {
     calls++;
     assert.ok(request.eligible.emp_test > Date.parse(at('08:59')));
-    return [{gate:'Gate 1 Entry', errors:[], events:[{employeeId:employee.id, timestamp:at('08:59'),
+    return [{gate:'Gate 1 Entry', errors:[], events:[{employeeId:employee.id, timestamp:at('06:30'),
       confidence:0.45, videoUrl}]}, {gate:'Gate 2 Entry', errors:['missing segment'], events:[]}];
   };
   t.mock.method(Date, 'now', () => Date.parse(at('09:29')));
@@ -44,7 +44,7 @@ test('09:30 IST archive sweep preserves subsequent punches and runs once', async
   Date.now.mock.mockImplementation(() => Date.parse(at('10:30')));
   await sweep();
   assert.equal(calls, 1);
-  assert.equal(saved.checkIn, new Date(at('08:59')).toISOString());
+  assert.equal(saved.checkIn, new Date(at('06:30')).toISOString());
   assert.deepEqual(saved.punches.slice(0,2), record.punches);
   assert.equal(saved.punches.length, 3);
   const report = JSON.parse(fs.readFileSync(path.join(reportFolder, date+'.json')));

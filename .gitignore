@@ -40,6 +40,7 @@ __pycache__/
 
 /attendance-pg/
 /data/event_spool/
+/data/camera-coverage.json
 /.pg-init.tmp
 /data/postgres-migrated
 *.log.1
