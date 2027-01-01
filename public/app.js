@@ -1933,9 +1933,14 @@ function applyFiltersPunches() {
   }
   
   if (sourceFilter) {
-    filtered = filtered.filter(row => {
-      if (String(row.source || '').toLowerCase() === sourceFilter) return true;
-      return Array.isArray(row.punches) && row.punches.some(p => p && String(p.source || '').toLowerCase() === sourceFilter);
+    filtered = filtered.flatMap(row => {
+      const matches = source => String(source || '').toLowerCase() === sourceFilter;
+      if (!row.punches?.length) return matches(row.source) ? [row] : [];
+      const punches = row.punches.filter(p => p && matches(p.source || row.source))
+        .sort((a,b) => new Date(a.time) - new Date(b.time));
+      if (!punches.length) return [];
+      return [{ ...row, punches, checkIn: punches.find(p => p.type === 'in')?.time,
+        checkOut: punches.findLast(p => p.type === 'out')?.time }];
     });
   }
   
@@ -2041,13 +2046,13 @@ function renderPunchesTable(r) {
               tStr = new Date(p.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             } catch(e) {}
             const badgeClass = p.type === 'in' ? 'badge-blue' : 'badge-purple';
-            const srcStr = p.source ? ` [${p.source}]` : '';
+            const srcStr = p.source ? ` [${escapeHtml(p.source)}]` : '';
             return `
               <div class="punch-item" style="display: inline-flex; align-items: center; gap: 4px; margin-bottom: 2px;">
                 <span class="badge ${badgeClass}" style="font-size: 0.7rem; padding: 3px 6px; border-radius: 4px;" title="${escapeHtml(p.siteName)}">
                   <strong>#${idx + 1} ${p.type.toUpperCase()}:</strong> ${tStr}${srcStr}
                 </span>
-                <span style="font-size: 0.65rem; color: var(--text-tertiary);">(${p.siteName})</span>
+                <span style="font-size: 0.65rem; color: var(--text-tertiary);">${p.siteName ? '(' + escapeHtml(p.siteName) + ')' : ''}</span>
               </div>
             `;
           }).join('')}
@@ -2058,7 +2063,7 @@ function renderPunchesTable(r) {
     let sitesVisited = "—";
     if (row.punches && row.punches.length > 0) {
       const sites = [...new Set(row.punches.map(p => p.siteName).filter(Boolean))];
-      sitesVisited = sites.map(s => `<span class="badge badge-secondary" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px;">${s}</span>`).join(' ');
+      sitesVisited = sites.map(s => `<span class="badge badge-secondary" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px;">${escapeHtml(s)}</span>`).join(' ') || '—';
     } else if (row.siteName) {
       sitesVisited = `<span class="badge badge-secondary" style="font-size: 0.7rem; padding: 2px 5px; border-radius: 4px;">${row.siteName}</span>`;
     }
@@ -8071,6 +8076,14 @@ async function loadCctvCameras() {
 
 let _editingPunchZone = [];
 
+// Snapshot coordinates (640 x 360). Preview only until the operator saves the camera.
+const floorZones = {
+  cctv_1782877973439_959769: [[243,303],[363,298],[372,345],[244,351]],
+  cctv_1782877974843_47964: [[143,294],[257,286],[285,317],[150,326]],
+  cctv_1781867453823_502241: [[254,278],[373,276],[376,306],[247,306]],
+  cctv_1781867453823_502242: [[232,325],[358,316],[363,346],[229,354]]
+};
+
 function _drawCctvZoneOverlay() {
   const canvas = document.getElementById('cctv-zone-canvas');
   const hint = document.getElementById('cctv-zone-hint');
@@ -8106,7 +8119,7 @@ function _drawCctvZoneOverlay() {
   if (hint) {
     if (_editingPunchZone.length === 0) hint.textContent = 'No box drawn — camera uses legacy crossing line.';
     else if (_editingPunchZone.length < 4) hint.textContent = `${_editingPunchZone.length}/4 corners placed — click snapshot to add corner.`;
-    else hint.textContent = 'Drag a corner to adjust the zone. Save Camera to activate it.';
+    else hint.textContent = 'Check the floor alignment and drag corners to adjust. Saving replaces crossing detection with the stop requirement.';
   }
 }
 
@@ -8142,8 +8155,17 @@ window.refreshCctvZoneSnapshot = function() {
   const idVal = document.getElementById('cctv-id')?.value;
   const img = document.getElementById('cctv-zone-img');
   if (!img) return;
+  const preset = document.getElementById('cctv-floor-preset');
+  if (preset) {
+    preset.style.display = floorZones[idVal] ? 'inline-flex' : 'none';
+    preset.hidden = !floorZones[idVal];
+    preset.onclick = () => {
+      _editingPunchZone = floorZones[idVal].map(([x,y]) => [x/640,y/360]);
+      _drawCctvZoneOverlay();
+    };
+  }
   if (idVal) {
-    img.src = `/api/cctv/snapshot/${encodeURIComponent(idVal)}?max_width=640&quality=75&t=${Date.now()}`;
+    img.src = `/api/cctv/snapshot/${encodeURIComponent(idVal)}?max_width=640&show_tracking=0&quality=75&t=${Date.now()}`;
   } else {
     img.removeAttribute('src');
   }
