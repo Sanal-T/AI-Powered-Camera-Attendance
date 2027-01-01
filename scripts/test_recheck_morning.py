@@ -12,6 +12,37 @@ import morning_recorder as recorder
 
 
 class MorningReviewTests(unittest.TestCase):
+    def test_native_replay_only_recovers_one_matching_gate1_entry_crossing(self):
+        track = dict(crossing=(100, Path("clip.mp4"), 3), samples=[], crossing_head=(50, 20))
+        votes = [(100 + i / 10, np.array([.5, .1, i])) for i in range(3)]
+        matrix = np.eye(3)[:2]
+        def review_gate(gate):
+            return review.review_crossing(None, track, gate, matrix, ["a", "b"])
+
+        with patch.object(review.cv2, "VideoCapture") as capture, patch.object(review, "yield_to_live"), \
+                patch.object(review, "observe") as observe:
+            for gate in ("Gate 1 Exit", "Gate 2 Entry", "Gate 2 Exit"):
+                self.assertNotIn("employeeId", review_gate(gate))
+            track["samples"] = votes
+            self.assertEqual(review_gate("Gate 1 Entry")["employeeId"], "a")
+            capture.assert_not_called()
+            track["samples"] = []
+            cap = capture.return_value
+            cap.get.return_value = 25
+            cap.read.return_value = (True, np.zeros((100, 100, 3)))
+            def replay(model, frame, stamp, tracks, *args):
+                if not tracks:
+                    tracks.extend(candidates)
+            observe.side_effect = replay
+            candidates = [dict(track, samples=votes)]
+            self.assertEqual(review_gate("Gate 1 Entry")["employeeId"], "a")
+            self.assertEqual(observe.call_count, 101)
+            candidates.append(dict(track, samples=votes))
+            self.assertNotIn("employeeId", review_gate("Gate 1 Entry"))
+            candidates.pop()
+            candidates[0]["crossing_head"] = (70, 20)
+            self.assertNotIn("employeeId", review_gate("Gate 1 Entry"))
+
     def test_short_occlusion_requires_matching_face_for_archive_crossing(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         for returning_vector, expected in (([1., 0.], True), ([0., 1.], False)):

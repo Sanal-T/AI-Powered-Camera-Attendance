@@ -7803,7 +7803,7 @@ async function loadCctvCameras() {
         </div>
         ${previewHtml}
         <div style="font-size: 0.75rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px;">
-          <div style="text-overflow: ellipsis; overflow: hidden; white-space: nowrap;"><span style="color: var(--text-tertiary);">Source:</span> <code style="color: var(--color-primary);">${cam.source}</code></div>
+          <div style="text-overflow: ellipsis; overflow: hidden; white-space: nowrap;"><span style="color: var(--text-tertiary);">Source:</span> <code style="color: var(--color-primary);">${escapeHtml(String(cam.source || '').replace(/(\w+:\/\/)[^/]*@/, '$1').split(/[?#]/)[0])}</code></div>
           <div><span style="color: var(--text-tertiary);">Target Location:</span> ${siteName}</div>
           <div><span style="color: var(--text-tertiary);">Action Mode:</span> ${cam.eventType.toUpperCase()}${cam.invertDirection ? ' (Inverted)' : ''}</div>
         </div>

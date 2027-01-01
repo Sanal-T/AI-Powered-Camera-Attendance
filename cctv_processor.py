@@ -1103,7 +1103,16 @@ class CCTVStreamProcessor(threading.Thread):
                       cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
             if hasattr(cv2, "CAP_PROP_N_THREADS"):
                 params.extend([cv2.CAP_PROP_N_THREADS, 2])
-            c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, params)
+            source = self.source
+            if source.lower().startswith(("rtsp://", "rtsps://")) and self.name.lower() in (
+                "gate 1 entry", "gate 1 exit", "gate 2 entry", "gate 2 exit"
+            ):
+                source = re.sub(r"([?&]subtype=)1(?=&|$)", r"\g<1>0", source)
+            c = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+            if source != self.source and not c.isOpened():
+                c.release()
+                logger.warning(f"[{self.name}] Main stream unavailable. Using configured stream.")
+                c = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, params)
         return c
 
     def run(self):
@@ -2479,6 +2488,19 @@ class CCTVStreamProcessor(threading.Thread):
             small_face_ok = (not is_small_face) or (track["rec_attempts"] < 6) or (track["frames_active"] % 3 == 0)
             stagnant_throttle = (not is_unidentified) or (track["rec_attempts"] < 10) or is_closer_unidentified or (track["frames_active"] % 4 == 0)
             should_recognize = (within_cap and small_face_ok and stagnant_throttle and w_box >= 22 and h_box >= 22 and (is_unidentified or is_clearer_view))
+            # A clear Gate 1 face can last only 0.2 seconds around the crossing.
+            if (self.name.lower() == "gate 1 entry" and is_unidentified and not is_small_face
+                    and det["liveness"] and track["total_rec_attempts"] < 45):
+                height, width = frame.shape[:2] if frame is not None else (720, 1280)
+                line = _CAMERA_PUNCH_BOXES["gate 1 entry"]["line_norm"]
+                x, y = curr_leg
+                crossed_at = track.get("crossing_time")
+                if crossed_at:
+                    near_line = 0 <= now - crossed_at <= 1.5
+                else:
+                    near_line = (line[0][0] <= x / width <= line[1][0]
+                                 and abs(y - _line_y_at_x(line, width, height, x)) <= .10 * height)
+                should_recognize = should_recognize or near_line
             best_sharpness = track.get("attempted_face_sharpness", 0.0)
             # Reserve a few attempts for a sharper view after the regular attempts run out.
             retry_clear_face = (
@@ -3240,6 +3262,7 @@ def start_cctv_thread(camera_id, name, source, site_name, event_type, threshold=
                 getattr(existing, '_y_line_percent', None) == y_line_percent and
                 getattr(existing, 'ignore_roi', None) == (ignore_roi or []) and
                 getattr(existing, 'punch_zone', None) == (punch_zone or None) and
+                existing.require_face_facing == bool(require_face_facing) and
                 abs(float(getattr(existing, 'dwell_seconds', 1.0)) - float(dwell_seconds or 1.0)) < 1e-6):
                 logger.info(f"Camera thread {camera_id} is already running with identical configuration. Skipping restart.")
                 return True

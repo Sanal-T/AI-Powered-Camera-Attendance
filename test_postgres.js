@@ -39,6 +39,17 @@ try {
 }
 d.settings.test = true;
 const delivery = 'b'.repeat(32);
+// Reproduce a retention rollover with IDs that move between array slots.
+const cameras = d.cameraEvents;
+d.cameraEvents = ['1','2','3','4'].map(ch=>({id:'cctv_log_'+ch.repeat(32)}));
+db.writeAtomic(d);
+d.cameraEvents = d.cameraEvents.slice(1);
+db.writeAtomic(d);
+assert.deepEqual(db.pg.request('reload').cameraEvents,d.cameraEvents);
+assert.throws(()=>db.pg.request('save',{...d,cameraEvents:[...d.cameraEvents,d.cameraEvents[0]]}),/camera_delivery/);
+assert.deepEqual(db.pg.request('reload').cameraEvents,d.cameraEvents);
+d.cameraEvents = cameras;
+console.log('Camera rollover and duplicate rollback passed');
 db.writeAtomic(d,false,delivery);
 assert(db.pg.request('received',delivery));
 assert(db.pg.request('reload').settings.test);

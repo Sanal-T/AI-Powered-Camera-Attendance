@@ -68,8 +68,20 @@ if (!isMainThread && workerData?.port) {
         FROM attendance_daily a CROSS JOIN LATERAL jsonb_array_elements(
           CASE WHEN jsonb_typeof(a.body->'punches')='array' THEN a.body->'punches' ELSE '[]' END) p;
         CREATE TABLE IF NOT EXISTS cctv_deliveries(delivery_id text PRIMARY KEY, received_at timestamptz DEFAULT now());
-        CREATE UNIQUE INDEX IF NOT EXISTS camera_delivery ON camera_events ((body->>'id'))
-          WHERE body->>'id' ~ '^cctv_log_[a-f0-9]{32}$';
+        -- Retention shifts rows to earlier positions. Check delivery uniqueness
+        -- after the whole batch has moved, including existing installations.
+        DO $migration$
+        BEGIN
+          IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='camera_events'::regclass AND conname='camera_delivery' AND condeferrable AND condeferred) THEN
+            ALTER TABLE camera_events ADD COLUMN unique_delivery text GENERATED ALWAYS AS
+              (CASE WHEN body->>'id' ~ '^cctv_log_[a-f0-9]{32}$' THEN body->>'id' END) STORED;
+            ALTER TABLE camera_events ADD CONSTRAINT camera_delivery_new UNIQUE (unique_delivery) DEFERRABLE INITIALLY DEFERRED;
+            IF EXISTS (SELECT FROM pg_index WHERE indrelid='camera_events'::regclass AND indexrelid=to_regclass('camera_delivery')) THEN
+              DROP INDEX camera_delivery;
+            END IF;
+            ALTER TABLE camera_events RENAME CONSTRAINT camera_delivery_new TO camera_delivery;
+          END IF;
+        END $migration$;
         CREATE TABLE IF NOT EXISTS attendance_audit(changed_at timestamptz DEFAULT now(), old_row jsonb, new_row jsonb);
         CREATE OR REPLACE FUNCTION audit_changes() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN INSERT INTO attendance_audit(old_row,new_row) VALUES(OLD.body,NEW.body); RETURN NULL; END $$;

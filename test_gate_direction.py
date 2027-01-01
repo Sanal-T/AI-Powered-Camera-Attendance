@@ -7,6 +7,32 @@ from cctv_processor import CCTVStreamProcessor, _evaluate_punch_box
 
 
 class GateDirectionTest(unittest.TestCase):
+    def test_main_stream_with_configured_fallback(self):
+        source = "rtsps://camera/video/live?channel=1&subtype=1&unicast=true"
+        for name in ("Gate 1 Entry", "Gate 1 Exit", "Gate 2 Entry", "Gate 2 Exit"):
+            camera = SimpleNamespace(name=name, source=source)
+            with patch.object(processor.cv2, "VideoCapture") as capture:
+                main, fallback = Mock(), Mock()
+                main.isOpened.return_value = False
+                capture.side_effect = [main, fallback]
+                self.assertIs(CCTVStreamProcessor._open_source(camera), fallback)
+                self.assertEqual([call.args[0] for call in capture.call_args_list],
+                                 [source.replace("subtype=1", "subtype=0"), source])
+                main.release.assert_called_once()
+
+    def test_recognition_uses_original_pixels_and_landmarks(self):
+        from face_recognition_service import FaceRecognitionModel
+        model = Mock(onnx_lock=processor.threading.Lock())
+        detect = model.fast_app.det_model.detect
+        np = processor.np
+        detect.return_value = (np.array([[20, 40, 80, 120, .9]]), np.array([[[30, 50], [60, 50]]]))
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        faces, pixels = FaceRecognitionModel.detect_faces(model, frame)
+        self.assertEqual(detect.call_args.args[0].shape[:2], (720, 1280))
+        self.assertIs(pixels, frame)
+        np.testing.assert_allclose(faces[0].bbox, [30, 60, 120, 180])
+        np.testing.assert_allclose(faces[0].kps, [[45, 75], [90, 75]])
+
     def test_gate2_unknown_face_continuity_through_occlusion(self):
         for vector, expected in (([1., 0.], True), ([0., 1.], False)):
             camera = Mock()
@@ -114,6 +140,30 @@ class GateDirectionTest(unittest.TestCase):
                 accepted, _ = _evaluate_punch_box("gate 2 entry", 1000, 1000,
                     poses[-1][1], track=track, is_fallback=fallback)
                 self.assertEqual(accepted, expected)
+
+    def test_only_gate1_entry_bypasses_throttle_near_crossing(self):
+        for name in ("Gate 1 Entry", "Gate 1 Exit", "Gate 2 Entry", "Gate 2 Exit"):
+            camera = Mock(threshold=.42, tracks={}, next_track_id=1)
+            camera.name = name
+            camera._evaluate_gate2_exit.return_value = (False, None)
+            camera._resolve_track_identity.return_value = (None, 0.0, None)
+            camera._recognize_detection.return_value = (None, 0.0)
+            detection = dict(centroid=(620, 200), bbox=(595, 175, 645, 225),
+                             feet_point=(620, 610), face_obj=object(), liveness=True)
+            CCTVStreamProcessor.register_track(camera, detection, 100, None)
+            track = camera.tracks[1]
+            track.update(rec_attempts=20, total_rec_attempts=20, best_attempted_area=2500)
+            camera._recognize_detection.reset_mock()
+            for i, feet in enumerate((400, 610, 710, 710)):
+                if i == 2:
+                    track["crossing_time"] = 100.2
+                if i == 3:
+                    track["total_rec_attempts"] = 45
+                CCTVStreamProcessor.update_track(camera, 1, dict(detection, feet_point=(620, feet)),
+                                                 100.1 + i / 10, None)
+                expected = name == "Gate 1 Entry" and i in (1, 2)
+                self.assertEqual(camera._recognize_detection.called, expected, (name, i))
+                camera._recognize_detection.reset_mock()
 
     def test_gate2_retries_sharper_face_after_regular_attempts(self):
         camera = Mock()

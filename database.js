@@ -1759,6 +1759,19 @@ class Database {
   // Handles linking or flags it
   recordSingleFromWhatsApp(parsedData, rawText, messageTimestamp = null) {
     let db = this.read();
+    const leave = ['leave','half-day-leave'].includes(parsedData.extractedAction);
+    if (leave && parsedData.isSuccess) {
+      const date = parsedData.leaveDate || getLocalDateString(messageTimestamp || new Date());
+      const previous = db.attendance.find(a=>a.employeeId===parsedData.matchedEmployeeId && a.date===date);
+      if (previous) {
+        const status = parsedData.extractedAction==='leave' ? 'leave' : 'half-day leave';
+        const physical = previous.punches?.some(p=>['CCTV','Biometric','Punching Machine'].includes(p.source));
+        if (!physical && previous.status===status && (status==='leave' ||
+            previous.halfDayPeriod===(parsedData.halfDayPeriod || 'second'))) return previous;
+        parsedData.isSuccess = false;
+        parsedData.reason = physical ? 'CCTV or biometric attendance conflicts with leave' : 'Existing attendance or leave requires review';
+      }
+    }
     
     // Auto-registration from text messages is disabled to prevent message text/phrases (e.g., "Good morning") from creating garbage employee profiles.
     // Any unrecognized names will go to the Exception Resolution Board for manual review and mapping.
@@ -1772,7 +1785,9 @@ class Database {
         senderJid: parsedData.senderJid || "",
         senderNameHint: parsedData.senderNameHint || "",
         messageText: rawText,
-        reason: parsedData.reason || "Unable to extract details",
+        reason: leave ? [parsedData.extractedName,parsedData.leaveDate,parsedData.reason].filter(Boolean).join(' · ') :
+          parsedData.reason || "Unable to extract details",
+        ...(leave ? {reportKey:parsedData.reportKey,leaveDate:parsedData.leaveDate,halfDayPeriod:parsedData.halfDayPeriod} : {}),
         extractedName: parsedData.extractedName,
         extractedSite: parsedData.extractedSite,
         extractedAction: parsedData.extractedAction,
@@ -1811,6 +1826,7 @@ class Database {
       targetDateStr = parsedData.checkOutTime.split('T')[0];
     }
 
+    if (leave && parsedData.leaveDate) targetDateStr = parsedData.leaveDate;
     const existingLogIndex = db.attendance.findIndex(a => a.employeeId === employee.id && a.date === targetDateStr);
 
     // Dynamic timestamp helpers to align defaults with the target date
@@ -1967,6 +1983,7 @@ class Database {
         isHalfDay: true,
         isFullDay: false,
         calculatedWage: halfWage,
+        halfDayPeriod: parsedData.halfDayPeriod || 'second',
         messageText: rawText,
         status: "half-day leave",
         travelHours: 0.0
@@ -2171,6 +2188,10 @@ class Database {
           console.error("Failed to log worker line from list:", e);
         }
       });
+      if (parsedData.items.every(i=>['leave','half-day-leave'].includes(i.extractedAction))) {
+        parsedData.isSuccess = parsedData.items.every(i=>i.isSuccess);
+        return logs;
+      }
       // Auto-attendance for supervisor/sender
       const senderPhone = parsedData.items.find(i => i.rawSender)?.rawSender;
       if (senderPhone) {

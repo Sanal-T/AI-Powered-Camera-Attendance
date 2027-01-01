@@ -6823,7 +6823,10 @@ server.listen(PORT, () => {
             threshold: cam.threshold || 0.36,
             invert_direction: cam.invertDirection,
             y_line_percent: cam.yLinePercent,
-            ignore_roi: cam.ignoreRoi
+            ignore_roi: cam.ignoreRoi,
+            punch_zone: cam.punchZone || null,
+            dwell_seconds: cam.dwellSeconds ?? 1.0,
+            require_face_facing: cam.requireFaceFacing !== false
           })
         });
       } catch (err) {
