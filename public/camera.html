@@ -33,83 +33,7 @@
   <div class="app-layout">
     
     <!-- Sidebar Navigation -->
-    <aside class="sidebar">
-      <div class="sidebar-brand" onclick="switchTab('dashboard')" style="cursor: pointer;">
-        <div class="brand-logo">
-          <img src="/logo.jpg" class="brand-logo-img" alt="Logo">
-        </div>
-        <div class="brand-text">
-          <h2>INTEREXT</h2>
-          <span>Attendance Panel</span>
-        </div>
-      </div>
-      
-      <nav class="sidebar-nav">
-        <button class="nav-item active" onclick="switchTab('dashboard')">
-          <i data-lucide="layout-dashboard"></i>
-          <span>Dashboard</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('logs')">
-          <i data-lucide="calendar-range"></i>
-          <span>Attendance Log</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('punches')">
-          <i data-lucide="fingerprint"></i>
-          <span>Punches Log</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('whatsapp')">
-          <i data-lucide="message-circle"></i>
-          <span>WhatsApp Log</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('travel')">
-          <i data-lucide="navigation"></i>
-          <span>Travel Time Log</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('profiles')">
-          <i data-lucide="user-circle"></i>
-          <span>Employee Profiles</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('employees')">
-          <i data-lucide="users"></i>
-          <span>Workers Registry</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('payroll')">
-          <i data-lucide="wallet"></i>
-          <span>Monthly Payroll</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('welders')">
-          <i data-lucide="file-spreadsheet"></i>
-          <span>Welders Weekly</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('camera')">
-          <i data-lucide="video"></i>
-          <span>Camera Attendance</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('unknown')">
-          <i data-lucide="shield-alert"></i>
-          <span>Unknown Visitors</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('sites')">
-          <i data-lucide="map-pin"></i>
-          <span>Work Sites</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('holidays')">
-          <i data-lucide="calendar"></i>
-          <span>Holiday Calendar</span>
-        </button>
-        <button class="nav-item" onclick="switchTab('settings')">
-          <i data-lucide="sliders"></i>
-          <span>Settings</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-footer">
-        <div class="connection-pill status-disconnected" id="sidebar-status-pill">
-          <div class="status-indicator-ping"></div>
-          <span id="sidebar-status-text">Disconnected</span>
-        </div>
-      </div>
-    </aside>
+    <aside class="sidebar" data-navigation></aside>
 
     <!-- Main Workspace Content -->
     <main class="main-content">
@@ -141,9 +65,6 @@
       
       <!-- TAB 3.75: CAMERA ATTENDANCE VIEW -->
       <div id="tab-camera" class="tab-view active">
-        <!-- Local audio chimes for successful / unknown scans (offline-safe) -->
-        <audio id="sound-success" src="/sounds/success.wav" preload="auto"></audio>
-        <audio id="sound-error" src="/sounds/error.wav" preload="auto"></audio>
         <div class="glass-card log-panel">
           <div class="card-header flex-header">
             <div class="header-left">
@@ -151,6 +72,7 @@
               <p>Monitor real-time CCTV facial recognition events and configure camera integration streams.</p>
             </div>
             <div class="header-right flex-filters" style="display: flex; gap: 10px;">
+              <a href="/api/attendance/enrollment-audit.csv" download class="btn btn-secondary btn-icon"><i data-lucide="download"></i> Enrollment audit</a>
               <button class="btn btn-secondary btn-icon" onclick="getFaceRecognitionStatus()" title="Check face recognition status">
                 <i data-lucide="info"></i> Model Status
               </button>
@@ -336,7 +258,7 @@
             </div>
             <div style="position: relative; width: 100%; max-width: 560px; aspect-ratio: 16/9; background: #111; border-radius: 8px; overflow: hidden; cursor: crosshair;">
               <img id="cctv-zone-img" alt="Snapshot" style="width: 100%; height: 100%; object-fit: fill; display: block;">
-              <canvas id="cctv-zone-canvas" width="640" height="360" onclick="handleCctvZoneClick(event)" style="position: absolute; inset: 0; width: 100%; height: 100%;"></canvas>
+              <canvas id="cctv-zone-canvas" width="640" height="360" aria-label="Place four corners clockwise, then drag to adjust" style="touch-action:none;cursor:crosshair;position: absolute; inset: 0; width: 100%; height: 100%;"></canvas>
             </div>
             <span id="cctv-zone-hint" style="font-size: 0.72rem; color: var(--text-tertiary); margin-top: 6px; display: block;">No box drawn — camera uses legacy crossing line.</span>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; align-items: center;">
@@ -346,7 +268,7 @@
               </div>
               <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: normal; margin-top: 18px;">
                 <input type="checkbox" id="cctv-require-face" checked style="width: auto; margin: 0;">
-                <span style="font-size: 0.8rem; color: var(--text-secondary);">Require face detected inside box</span>
+                <span style="font-size: 0.8rem; color: var(--text-secondary);">Require a front-facing view during the dwell</span>
               </label>
             </div>
           </div>
@@ -426,6 +348,6 @@
     lucide.createIcons();
   </script>
   <!-- Frontend Controller Script -->
-  <script src="app.js?v=2.5"></script>
+  <script src="app.js?v=2.6"></script>
 </body>
 </html>

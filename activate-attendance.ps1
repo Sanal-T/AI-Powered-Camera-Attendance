@@ -5,16 +5,7 @@ $log = Join-Path $PSScriptRoot 'backups\attendance-cutover.log'
 function Write-CutoverLog([string]$Message) {
     Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $Message"
 }
-function Get-AttendanceListener([int]$Port, [string]$Executable, [string]$Script, [string]$Supervisor) {
-    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port)
-    if ($listeners.Count -ne 1) { throw "Unexpected listener count on $Port" }
-    $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($listeners[0].OwningProcess)"
-    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($owner.ParentProcessId)"
-    if ($owner.Name -ne $Executable -or $owner.CommandLine -notmatch $Script -or $parent.CommandLine -notmatch $Supervisor) {
-        throw "Could not verify attendance process or supervisor on $Port"
-    }
-    return $owner.ProcessId
-}
+. "$PSScriptRoot\attendance-listener.ps1"
 function Wait-AttendanceHealth([string]$Url, [string]$Field) {
     for ($attempt=0; $attempt -lt 60; $attempt++) {
         Start-Sleep -Seconds 2

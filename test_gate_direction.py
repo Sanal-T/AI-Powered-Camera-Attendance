@@ -7,6 +7,40 @@ from cctv_processor import CCTVStreamProcessor, _evaluate_punch_box
 
 
 class GateDirectionTest(unittest.TestCase):
+    def test_marked_box(self):
+        cam = CCTVStreamProcessor.__new__(CCTVStreamProcessor)
+        cam.punch_zone = [[.2,.2],[.8,.2],[.8,.8],[.2,.8]]
+        cam.dwell_seconds, cam.threshold, cam.require_face_facing = 1., .42, True
+        cam._canonical_emp_id = lambda v: v
+        track = dict(best_emp_id="a", best_confidence=.6)
+        def sample(t, match="a", x=50, nose=20, pose=True):
+            face = SimpleNamespace(kps=[[10,10],[30,10],[nose,20],[14,30],[26,30]])
+            det = dict(pose_body=pose, face_obj=face, best_match=match, best_score=.6)
+            return cam._evaluate_custom_punch_zone(100,100,track,(x,50),t,det)[0]
+
+        cam.check_fallback_trajectory(1, None, is_expiring=True)
+        for t in (0,.5,1):
+            self.assertFalse(sample(t, nose=30))
+        self.assertFalse(sample(1.2, match=None))
+        self.assertFalse(sample(1.4))
+        self.assertFalse(sample(1.6, match="b"))
+        self.assertFalse(sample(2))
+        self.assertFalse(sample(2.5, pose=False))
+        self.assertFalse(sample(3))
+        self.assertFalse(sample(3.5))
+        self.assertTrue(sample(4))
+        self.assertFalse(sample(4.5))
+        self.assertFalse(sample(5))
+        self.assertFalse(sample(5.6,x=90))
+        self.assertFalse(sample(6))
+        self.assertFalse(sample(6.5))
+        self.assertTrue(sample(7))
+        track.clear()
+        with patch.object(processor.threading, "Thread") as thread:
+            for t in (8,8.5,9,9.5,10,10.5):
+                self.assertFalse(sample(t, match=None))
+            thread.return_value.start.assert_called_once()
+
     def test_main_stream_with_configured_fallback(self):
         source = "rtsps://camera/video/live?channel=1&subtype=1&unicast=true"
         for name in ("Gate 1 Entry", "Gate 1 Exit", "Gate 2 Entry", "Gate 2 Exit"):

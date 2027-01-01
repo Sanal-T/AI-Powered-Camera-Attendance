@@ -311,7 +311,7 @@ function requireAdminAuth(req, res, next) {
     reqPath.startsWith('/api/checkin') ||
     reqPath.startsWith('/api/employee') ||
     reqPath.startsWith('/uploads') ||
-    reqPath.startsWith('/api/cctv') ||
+    (reqPath.startsWith('/api/cctv/') && req.method !== 'DELETE') ||
     reqPath === '/api/face/cctv-event' ||
     reqPath.startsWith('/api/debug')
   ) {
@@ -1734,6 +1734,7 @@ app.get('/api/cctv/runtime-state', (req, res) => {
     hybridAttendance: true,
     phoneMatchDigits: 10,
     arrivalMonitoring: true,
+    gateDwellVersion: 3,
     attendanceStates: states
   });
 });
@@ -2469,6 +2470,8 @@ app.get('/api/face/health', async (req, res) => {
 
 // Non-blocking outbound webhook for gate LED/buzzer feedback (ESP32 / Shelly / relay)
 function triggerGateFeedbackWebhook(cameraId, status, payload = {}) {
+  // A delayed spool replay must never signal success to another person.
+  if (!(Math.abs(Date.now() - Date.parse(payload.timestamp)) <= 5000)) return;
   try {
     const cam = (database.getCctvCameras() || []).find(c => c && (c.id === cameraId || (payload.cameraName && c.name === payload.cameraName)));
     if (!cam) return;
@@ -2482,7 +2485,6 @@ function triggerGateFeedbackWebhook(cameraId, status, payload = {}) {
         cameraId: cam.id,
         cameraName: cam.name,
         eventType: payload.eventType || cam.eventType || 'entry',
-        employeeName: payload.employeeName || '',
         timestamp: new Date().toISOString()
       }),
       signal: AbortSignal.timeout(1500)
@@ -2490,62 +2492,13 @@ function triggerGateFeedbackWebhook(cameraId, status, payload = {}) {
   } catch (e) {}
 }
 
-// Resolve face ID (folder name) to employee database record
-function resolveEmployeeFromFaceId(faceId, employees) {
-  if (!faceId || !employees) return null;
-  faceId = String(faceId).replace(/(__cctv(?:_\d+)?|__proto_\d+)$/i, '');
+const {resolveEmployeeFromFaceId,validateCamera,enrollmentCsv}=require('./gate');
 
-  // 1. Direct ID match
-  let employee = employees.find(e => e.id === faceId);
-  if (employee) return employee;
-
-  // 2. Custom mapping overrides for known anomalies
-  const customFaceMappings = {
-    "akash_rana": "emp_2058",       // Akash Rana
-    "anandhu_sunil": "emp_2029",   // Anandhu Sunil
-    "anish_kumar_mk": "emp_1796116985275", // Anish Kumar Mk
-    "prasanth_em": "emp_2025",      // Prasanth E.M
-    "ramees": "emp_1795696925228",  // Ramees A
-    "ramees_a": "emp_1795696925228", // Ramees A
-    "remees": "emp_1795696925228",  // Ramees A (legacy embedding typo)
-    "ratheesh_ks": "emp_2048",      // Ratheesh K S
-    "pratheesh_ks": "emp_1002",     // Pratheesh K S
-    "pratheesh_k_s": "emp_1002",    // Pratheesh K S
-    "rebeesh_ks": "emp_1004",       // Rebeesh K S
-    "shinod_n_t": "emp_2001"        // Shinodh N T
-  };
-
-  const mappedId = customFaceMappings[faceId];
-  if (mappedId) {
-    employee = employees.find(e => e.id === mappedId);
-    if (employee) return employee;
-  }
-
-  // 3. Robust clean name matching
-  employee = employees.find(e => {
-    if (!e.name) return false;
-    const cleanDbName = e.name.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').trim();
-    const cleanInputName = faceId.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').trim();
-    
-    // Check exact matches first
-    if (cleanDbName === cleanInputName || cleanDbName.replace(/_/g, '') === cleanInputName.replace(/_/g, '')) {
-      return true;
-    }
-    
-    // Check if input name is a complete word segment of the DB name (e.g. "anandhu" matches "anandhu_sunil")
-    const dbWords = cleanDbName.split('_');
-    const inputWords = cleanInputName.split('_');
-    
-    // If input name is just one word, check if it's one of the DB words
-    if (inputWords.length === 1 && dbWords.includes(inputWords[0])) {
-      return true;
-    }
-    
-    return false;
-  });
-
-  return employee;
-}
+app.get('/api/attendance/enrollment-audit.csv',(req,res)=>{
+  const gallery=JSON.parse(fs.readFileSync(path.join(__dirname,'data','employee_embeddings.json'),'utf8'));
+  res.set('Cache-Control','no-store').attachment('gate-enrollment.csv').type('text/csv')
+    .send(enrollmentCsv(database.getEmployees(),gallery,database.getCameraEvents()));
+});
 
 // Recognize face from camera image
 app.post('/api/face/recognize', async (req, res) => {
@@ -3392,6 +3345,15 @@ app.get('/api/cctv', async (req, res) => {
   }
 });
 
+// A failed box read can light the local retry indicator without writing a punch.
+app.post('/api/cctv/box-retry', (req,res)=>{
+  if (!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+      req.headers.origin || !req.is('application/json')) return res.sendStatus(403);
+  if (!req.body?.cameraId) return res.sendStatus(400);
+  triggerGateFeedbackWebhook(req.body.cameraId,'unknown',{timestamp:new Date().toISOString()});
+  res.sendStatus(204);
+});
+
 // POST Add/Edit CCTV Camera config
 app.post('/api/cctv', async (req, res) => {
   try {
@@ -3400,6 +3362,8 @@ app.post('/api/cctv', async (req, res) => {
       return res.status(400).json({ error: 'Camera Name and Stream Source are required.' });
     }
     
+    const error=validateCamera(cameraData);
+    if (error) return res.status(400).json({error});
     const savedCamera = database.saveCctvCamera(cameraData);
     
     // If active, sync start to python microservice background thread
@@ -3604,7 +3568,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
 
       const saved = database.saveUnknownDetection(unknownEvent);
       io.emit('unknown_detection_updated', saved);
-      triggerGateFeedbackWebhook(camera_id, 'unknown', { cameraName: camera_name, eventType: event_type });
+      triggerGateFeedbackWebhook(camera_id, 'unknown', { cameraName: camera_name, eventType: event_type, timestamp: saved.timestamp });
       return res.json({ success: true, status: 'unknown_logged', detection: saved });
     }
 
@@ -3628,6 +3592,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
       };
       const saved = database.saveUnknownDetection(unmappedEvent);
       io.emit('unknown_detection_updated', saved);
+      triggerGateFeedbackWebhook(camera_id, 'unknown', { cameraName: camera_name, eventType: event_type, timestamp: saved.timestamp });
       return res.json({ success: true, status: 'unmapped_logged_as_unknown', detection: saved });
     }
     
@@ -3905,7 +3870,7 @@ app.post('/api/face/cctv-event', async (req, res) => {
     triggerGateFeedbackWebhook(camera_id, 'recognized', {
       cameraName: camera_name,
       eventType: resolvedEventType,
-      employeeName: employee.name
+      timestamp
     });
     
     res.json({ success: true, cameraEvent: savedEvent, attendance: savedAttendance });
@@ -3955,11 +3920,20 @@ app.post('/api/pending/resolve', (req, res) => {
       }
     }
 
+    if (database.isBatching) return res.status(409).json({error:'Attendance update in progress. Retry shortly.'});
+    if (!['in','out'].includes(action)) return res.status(400).json({error:'Choose check-in or checkout.'});
     let createdEmployeeId = null;
     let createdSiteId = null;
 
     const db = database.read();
     let emp = employeeId ? db.employees.find(e => e.id === employeeId) : null;
+    let contact;
+    if (req.body.linkSenderPhone) {
+      if (!emp || emp.status !== 'active' || !siteId || !db.sites.some(s=>s.id===siteId))
+        return res.status(400).json({error:'Select an active employee and existing site to link this sender.'});
+      contact = phones.linkContact(pending, emp, db.employees);
+      if (contact.error) return res.status(409).json(contact);
+    }
     const normalizedEmployeeName = employeeName ? employeeName.trim() : "";
     const normalizedSiteName = siteName ? siteName.trim() : "";
 
@@ -4007,6 +3981,9 @@ app.post('/api/pending/resolve', (req, res) => {
     let attendanceRevertType = 'create';
 
     if (existingIndex >= 0) {
+      const previous = db.attendance[existingIndex];
+      if (previous.isManualOverride || previous.status === 'leave')
+        return res.status(409).json({error:'Review the existing manual entry or leave before assigning this punch.'});
       originalAttendanceRecord = JSON.parse(JSON.stringify(db.attendance[existingIndex]));
       attendanceRevertType = 'update';
     }
@@ -4033,7 +4010,7 @@ app.post('/api/pending/resolve', (req, res) => {
     } else {
       const resolvedSource = (pendingMsg && pendingMsg.type === 'selfie_verification') ? 'Selfie' : 'WhatsApp';
       if (existingIndex >= 0) {
-        record = db.attendance[existingIndex];
+        record = structuredClone(db.attendance[existingIndex]);
         record.checkOut = timestamp;
         record.messageText += pendingMsg ? ` | [RESOLVED] ${pendingMsg.messageText}` : " | Manual check-out";
         if (!record.punches) record.punches = [];
@@ -4078,26 +4055,18 @@ app.post('/api/pending/resolve', (req, res) => {
       }
     }
 
-    let linkedSenderPhone = null;
-    let updatedEmp;
-    if (req.body.linkSenderPhone) {
-      const number = phones.key(pendingMsg?.sender, pendingMsg?.senderJid);
-      if (!number) return res.status(400).json({error:'A valid sender phone is required.'});
-      const owners = phones.matches(pendingMsg.sender, db.employees, pendingMsg.senderJid);
-      if (owners.some(owner => owner.id !== emp.id)) {
-        return res.status(409).json({error:'Sender already linked to another employee.'});
-      }
-      updatedEmp = {...emp};
-      if (!emp.phone) updatedEmp.phone = number;
-      else if (!phones.matches(number, [emp]).length) {
-        updatedEmp.secondaryPhones = [...(emp.secondaryPhones || []), number];
-      }
-      if (pendingMsg.senderJid?.endsWith('@lid')) updatedEmp.whatsappLid = pendingMsg.senderJid.split('@')[0];
-      linkedSenderPhone = number;
+    // Save the link and the punch together. A contact-only edit must not recalculate wages.
+    let saved;
+    database.startTransaction();
+    try {
+      saved = database.saveAttendance(record);
+      if (contact) Object.assign(emp, contact);
+      database.deletePendingMessage(messageId);
+      database.commitTransaction();
+    } catch (error) {
+      if (database.isBatching) database.rollbackTransaction();
+      throw error;
     }
-    const saved = database.saveAttendance(record);
-    if (updatedEmp) database.saveEmployee(updatedEmp);
-    database.deletePendingMessage(messageId);
 
     // Track resolve action for undo
     undoStack.push({

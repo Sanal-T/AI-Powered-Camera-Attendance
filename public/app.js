@@ -1,3 +1,83 @@
+// Mount the shared navigation before page initialization and icon rendering.
+const navigation = document.querySelector('aside[data-navigation]');
+if (navigation) navigation.innerHTML = `
+      <div class="sidebar-brand" onclick="switchTab('dashboard')" style="cursor: pointer;">
+        <div class="brand-logo">
+          <img src="/logo.jpg" class="brand-logo-img" alt="Logo">
+        </div>
+        <div class="brand-text">
+          <h2>INTEREXT</h2>
+          <span>Attendance Panel</span>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" onclick="switchTab('dashboard')">
+          <i data-lucide="layout-dashboard"></i>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('logs')">
+          <i data-lucide="calendar-range"></i>
+          <span>Attendance Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('punches')">
+          <i data-lucide="fingerprint"></i>
+          <span>Punches Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('whatsapp')">
+          <i data-lucide="message-circle"></i>
+          <span>WhatsApp Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('travel')">
+          <i data-lucide="navigation"></i>
+          <span>Travel Time Log</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('profiles')">
+          <i data-lucide="user-circle"></i>
+          <span>Employee Profiles</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('employees')">
+          <i data-lucide="users"></i>
+          <span>Workers Registry</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('payroll')">
+          <i data-lucide="wallet"></i>
+          <span>Monthly Payroll</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('welders')">
+          <i data-lucide="file-spreadsheet"></i>
+          <span>Welders Weekly</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('camera')">
+          <i data-lucide="video"></i>
+          <span>Camera Attendance</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('unknown')">
+          <i data-lucide="shield-alert"></i>
+          <span>Unknown Visitors</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('sites')">
+          <i data-lucide="map-pin"></i>
+          <span>Work Sites</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('holidays')">
+          <i data-lucide="calendar"></i>
+          <span>Holiday Calendar</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('settings')">
+          <i data-lucide="sliders"></i>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="connection-pill status-disconnected" id="sidebar-status-pill">
+          <div class="status-indicator-ping"></div>
+          <span id="sidebar-status-text">Disconnected</span>
+        </div>
+      </div>
+    `;
+
 function toLocalISOString(date) {
   if (!date) return "";
   const tzOffset = date.getTimezoneOffset() * 60000;
@@ -1014,11 +1094,6 @@ function registerSocketEvents() {
     // Only refresh if already on the unknown tab and only silently
     if (state.activeTab === 'unknown') {
       refreshUnknownDetections();
-    }
-    const errChime = document.getElementById('sound-error');
-    if (errChime) {
-      errChime.currentTime = 0;
-      errChime.play().catch(() => {});
     }
     TransactionManager.showStatusToast("Unknown visitor detected on CCTV camera!", true);
   });
@@ -3663,6 +3738,11 @@ function initProfilesTab() {
   // View selected employee profile
   if (state.selectedProfileEmpId) {
     viewEmployeeProfile(state.selectedProfileEmpId);
+    if (queryEmpId && urlParams.get('edit') === '1') {
+      urlParams.delete('edit');
+      history.replaceState(null, '', '?' + urlParams);
+      editEmployee(queryEmpId);
+    }
   } else {
     // Render empty state
     document.getElementById('profile-details-card').innerHTML = `
@@ -5530,12 +5610,20 @@ window.setPayrollViewMode = function(mode) {
   table.classList.add(`payroll-view-${cleanMode}`);
   document.querySelectorAll('.payroll-mode-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === cleanMode);
+    btn.setAttribute('aria-pressed', btn.dataset.mode === cleanMode);
   });
   try { localStorage.setItem('payrollViewMode', cleanMode); } catch (_) {}
+  const labels = {3:'Employee', 8:'Days / Std', 10:'Rate', 11:'LOP · d', 13:'OT · h', 15:'Travel · h', 23:'Gross', 24:'Advance', 25:'Net pay'};
+  for (const [index, text] of Object.entries(labels)) {
+    const label = table.tHead.rows[0].cells[index-1].querySelector('.header-label');
+    label.dataset.original ||= label.textContent;
+    label.textContent = cleanMode === 'full' ? label.dataset.original : text;
+  }
+  table.querySelectorAll('.pay-details td').forEach(td => td.colSpan = payrollColumns(table));
   const footLabel = table.querySelector('tfoot tr td:first-child');
   if (footLabel) {
-    if (cleanMode === 'compact') footLabel.colSpan = 10;
-    else if (cleanMode === 'office') footLabel.colSpan = 18;
+    if (cleanMode === 'compact') footLabel.colSpan = 8;
+    else if (cleanMode === 'office') footLabel.colSpan = 12;
     else footLabel.colSpan = 24;
   }
 };
@@ -5573,6 +5661,10 @@ function applyFiltersPayroll() {
   let noMatchRow = document.getElementById('payroll-no-match-row');
   
   rows.forEach(tr => {
+    if (tr.classList.contains('pay-details')) {
+      tr.style.display = tr.previousElementSibling.style.display;
+      return;
+    }
     if (tr.id === 'payroll-no-match-row') return;
     if (tr.cells.length === 1 && tr.cells[0].colSpan > 10) return; // ignore loading spinner row
     
@@ -5651,6 +5743,72 @@ function applyFiltersPayroll() {
   updatePayrollTotalSum();
 }
 
+function payrollColumns(table) {
+  return table.classList.contains('payroll-view-full') ? 27 :
+    table.classList.contains('payroll-view-office') ? 14 : 10;
+}
+
+// Keep the original row as the only source for adjustments, filters and totals.
+function refreshPayrollSummary(tr) {
+  for (const index of [7,10,12,14]) {
+    tr.cells[index].dataset.summary = tr.cells[index+1].textContent.trim();
+  }
+  const details = tr.nextElementSibling;
+  if (!details?.classList.contains('pay-details')) return;
+  details.querySelectorAll('output').forEach(out => {
+    out.textContent = tr.cells[out.dataset.index].textContent.trim();
+  });
+}
+
+function togglePayrollDetails(button) {
+  const row = button.closest('tr');
+  const next = row.nextElementSibling;
+  const open = next?.classList.contains('pay-details');
+  button.setAttribute('aria-expanded', String(!open));
+  if (open) { next.remove(); return; }
+  const details = document.createElement('tr');
+  details.className = 'pay-details';
+  const cell = details.insertCell();
+  cell.colSpan = payrollColumns(row.closest('table'));
+  const panel = document.createElement('div');
+  cell.append(panel);
+  for (const [index, title] of [[16,'Extra days'],[18,'Missing days'],[20,'Holidays'],[3,'Basic'],[4,'DA'],[5,'Allowances'],[6,'Monthly'],[25,'Company']]) {
+    const label = document.createElement('label');
+    label.textContent = title;
+    const source = row.cells[index].querySelector('input');
+    if (source) {
+      const input = source.cloneNode();
+      input.removeAttribute('oninput');
+      input.value = source.value;
+      input.setAttribute('aria-label', title);
+      input.oninput = () => {
+        source.value = input.value;
+        recalculatePayrollRow(source);
+      };
+      label.append(input);
+    }
+    const output = document.createElement('output');
+    output.dataset.index = source ? index+1 : index;
+    label.append(output);
+    panel.append(label);
+  }
+  const link = document.createElement('a');
+  link.href = '/profiles?edit=1&employeeId=' + encodeURIComponent(row.dataset.empId);
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.className = 'btn btn-secondary btn-sm';
+  link.textContent = 'Edit profile';
+  panel.append(link);
+  if (row.cells[0].textContent.trim().toLowerCase() === 'office staff') {
+    const settings = link.cloneNode();
+    settings.href = '/settings#settings-basic-ratio';
+    settings.textContent = 'Company-wide salary split';
+    panel.append(settings);
+  }
+  row.after(details);
+  refreshPayrollSummary(row);
+}
+
 function renderPayrollTable(data) {
   const tbody = document.getElementById('payroll-table-body');
   if (!tbody) return;
@@ -5708,7 +5866,7 @@ function renderPayrollTable(data) {
       <td class="cell-allowances" data-val="${isDaily ? 0 : row.allowances}">${isDaily ? '—' : '₹' + row.allowances.toFixed(2)}</td>
       <td class="cell-actual-salary" data-val="${isDaily ? 0 : row.actualSalary}">${isDaily ? '—' : '₹' + row.actualSalary.toFixed(2)}</td>
       <td>
-        <input type="number" class="table-input input-std-working-days" value="${row.stdWorkingDays}" step="1" min="0" oninput="recalculatePayrollRow(this)">
+        <input type="number" required class="table-input input-std-working-days" value="${row.stdWorkingDays}" step="1" min="1" oninput="recalculatePayrollRow(this)">
       </td>
       <td class="cell-working-days" data-val="${row.workingDays}">${row.workingDays}</td>
       <td class="cell-daily-wages" data-val="${dailyRate}">₹${dailyRate.toFixed(2)}</td>
@@ -5744,11 +5902,17 @@ function renderPayrollTable(data) {
       <td class="cell-company"><strong>${row.company || "—"}</strong></td>
       <td>
         <div class="btn-actions-grid">
-          <button class="btn-table-action" onclick="editEmployee('${row.employeeId}')" title="Edit Employee Profile"><i data-lucide="edit-3" style="width: 14px; height: 14px;"></i></button>
+          <button class="btn-table-action" type="button" aria-expanded="false" onclick="togglePayrollDetails(this)" aria-label="Payroll details for ${escapeHtml(row.employeeName)}" title="Payroll details"><i data-lucide="chevron-down" style="width: 14px; height: 14px;"></i></button>
         </div>
       </td>
     `;
+    tr.cells[2].dataset.summary = [row.userId, row.modeOfWork].filter(Boolean).join(' · ');
+    for (const i of [7,10,12,14,16,18,20,23]) {
+      tr.cells[i].querySelector('input').setAttribute('aria-label',
+        tbody.closest('table').tHead.rows[0].cells[i].querySelector('.header-label').textContent);
+    }
     tbody.appendChild(tr);
+    refreshPayrollSummary(tr);
   });
   if (window.lucide) window.lucide.createIcons();
   updatePayrollTotalSum();
@@ -5758,6 +5922,7 @@ function recalculatePayrollRow(inputEl) {
   const tr = inputEl.closest('tr');
   if (!tr) return;
 
+  if (!tr.querySelector('.input-std-working-days').validity.valid) return;
   const modeOfWorkCell = tr.cells[0];
   const modeOfWork = modeOfWorkCell ? modeOfWorkCell.textContent.toLowerCase().trim() : '';
   const isOfficeStaff = modeOfWork === 'office staff';
@@ -5893,11 +6058,23 @@ function recalculatePayrollRow(inputEl) {
   updateCell('.cell-missing-days-amount', missingDaysAmount);
   updateCell('.cell-earned-salary', earnedSalary);
   updateCell('.cell-net-salary', netSalary);
+  refreshPayrollSummary(tr);
+  const details = tr.nextElementSibling;
+  if (details?.classList.contains('pay-details')) {
+    details.querySelectorAll('input').forEach((copy,i) => {
+      if (document.activeElement !== copy) copy.value = tr.cells[16+i*2].querySelector('input').value;
+    });
+  }
   
   updatePayrollTotalSum();
 }
 
 async function savePayrollAdjustments() {
+  const invalid = document.querySelector('#payroll-table-body tr[data-emp-id] .input-std-working-days:invalid');
+  if (invalid) {
+    alert('Check payroll inputs for ' + invalid.closest('tr').cells[2].textContent.trim() + '. ' + invalid.validationMessage);
+    return;
+  }
   const rows = document.querySelectorAll('#payroll-table-body tr');
   if (rows.length === 0) return;
 
@@ -7438,7 +7615,7 @@ async function captureAndRecognizeFace() {
   }
 }
 
-// Webcam Auto-Scanning Loops & Chimes
+// Webcam Auto-Scanning Loops & Visual Notifications
 let autoScanInterval = null;
 let lastScannedEmployee = null;
 let lastScanTime = 0;
@@ -7692,12 +7869,6 @@ function showFloatingNotification(employeeName, confidence, eventType) {
     toast.style.transform = 'translateX(0)';
   }, 100);
   
-  const chime = document.getElementById('sound-success');
-  if (chime) {
-    chime.currentTime = 0;
-    chime.play().catch(e => console.log('Audio chime delayed:', e));
-  }
-  
   setTimeout(() => {
     toast.style.transform = 'translateX(120%)';
     setTimeout(() => {
@@ -7935,20 +8106,32 @@ function _drawCctvZoneOverlay() {
   if (hint) {
     if (_editingPunchZone.length === 0) hint.textContent = 'No box drawn — camera uses legacy crossing line.';
     else if (_editingPunchZone.length < 4) hint.textContent = `${_editingPunchZone.length}/4 corners placed — click snapshot to add corner.`;
-    else hint.textContent = 'Stand-in-Box active (4 corners saved on Save Camera).';
+    else hint.textContent = 'Drag a corner to adjust the zone. Save Camera to activate it.';
   }
 }
 
-window.handleCctvZoneClick = function(ev) {
-  const canvas = document.getElementById('cctv-zone-canvas');
-  if (!canvas) return;
-  if (_editingPunchZone.length >= 4) _editingPunchZone = [];
-  const rect = canvas.getBoundingClientRect();
-  const nx = Math.max(0, Math.min(1, Number(((ev.clientX - rect.left) / rect.width).toFixed(4))));
-  const ny = Math.max(0, Math.min(1, Number(((ev.clientY - rect.top) / rect.height).toFixed(4))));
-  _editingPunchZone.push([nx, ny]);
-  _drawCctvZoneOverlay();
-};
+const zoneCanvas = document.getElementById('cctv-zone-canvas');
+if (zoneCanvas) {
+  let corner=-1;
+  const moveCorner = ev => {
+    if (corner<0) return;
+    const rect=zoneCanvas.getBoundingClientRect();
+    const unit=value=>Math.min(1,Math.max(0,Number(value.toFixed(4))));
+    _editingPunchZone[corner]=[unit((ev.clientX-rect.left)/rect.width),unit((ev.clientY-rect.top)/rect.height)];
+    _drawCctvZoneOverlay();
+  };
+  zoneCanvas.onpointerdown=ev=>{
+    if (!ev.isPrimary || ev.button!==0) return;
+    const rect=zoneCanvas.getBoundingClientRect();
+    corner=_editingPunchZone.findIndex(([x,y])=>Math.hypot(rect.left+x*rect.width-ev.clientX,rect.top+y*rect.height-ev.clientY)<18);
+    if (corner<0 && _editingPunchZone.length===4) return;
+    if (corner<0) corner=_editingPunchZone.length;
+    zoneCanvas.setPointerCapture(ev.pointerId);
+    moveCorner(ev);
+  };
+  zoneCanvas.onpointermove=ev=>{if(ev.isPrimary)moveCorner(ev)};
+  zoneCanvas.onlostpointercapture=()=>{corner=-1};
+}
 
 window.clearCctvPunchZone = function() {
   _editingPunchZone = [];
@@ -8072,6 +8255,10 @@ async function handleCctvSubmit(event) {
       return;
     }
 
+    if (_editingPunchZone.length && _editingPunchZone.length !== 4) {
+      alert('Place all four corners in order around the floor marking or select Clear Box.');
+      return;
+    }
     const camera = {
       id: idVal || undefined,
       name: nameVal,
@@ -8080,14 +8267,14 @@ async function handleCctvSubmit(event) {
       eventType: eventTypeVal,
       status: statusVal,
       invertDirection: invertVal,
-      punchZone: _editingPunchZone.length >= 3 ? _editingPunchZone : null,
+      punchZone: _editingPunchZone.length === 4 ? _editingPunchZone : null,
       dwellSeconds: Number(document.getElementById('cctv-dwell-seconds')?.value || 1.0),
       requireFaceFacing: document.getElementById('cctv-require-face')?.checked !== false,
       onRecognizedUrl: (document.getElementById('cctv-webhook-ok')?.value || '').trim(),
       onUnknownUrl: (document.getElementById('cctv-webhook-fail')?.value || '').trim()
     };
 
-    console.log("[CCTV Submit] Submitting camera payload to server:", camera);
+
     const resp = await fetch('/api/cctv', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
