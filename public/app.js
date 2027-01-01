@@ -437,6 +437,61 @@ document.addEventListener('DOMContentLoaded', async () => {
   else if (path === '/settings' || path.endsWith('/settings.html')) currentPage = 'settings';
   
   state.activeTab = currentPage;
+  if (['dashboard','camera','logs'].includes(currentPage)) {
+    if (currentPage==='logs' && location.hash==='#arrival-review') {
+      document.getElementById('log-filter-status').value='arrival-review';
+    }
+    const banner=document.createElement('section');
+    banner.hidden=true;
+    banner.setAttribute('role','alert');
+    banner.style.cssText='padding:16px 20px;margin-bottom:18px;border:1px solid currentColor;border-left-width:5px;border-radius:8px;line-height:1.6;overflow-wrap:anywhere';
+    document.getElementById('tab-'+currentPage).prepend(banner);
+    const refreshCoverage=async()=>{
+      let health;
+      try {
+        const response=await fetch('/api/attendance/camera-health',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+        if (response.status===404) {
+          banner.hidden=false;
+          banner.style.color='var(--color-primary)';
+          banner.textContent='Restart the attendance server to activate camera monitoring and arrival reviews.';
+          return;
+        }
+        if (!response.ok) throw Error();
+        health=await response.json();
+        if (!health.checkedAt || Date.now()-health.checkedAt>60000) throw Error();
+      } catch {
+        health={offline:['Unable to verify camera status']};
+      }
+      const offline=health.offline.length>0;
+      banner.hidden=!offline && !health.count;
+      if (banner.hidden) return;
+      banner.style.color=offline?'var(--color-danger, #ef4444)':'var(--color-primary)';
+      banner.style.background=offline?'rgba(239,68,68,.10)':'rgba(255,122,0,.09)';
+      const title=document.createElement('strong');
+      title.textContent=offline?'Camera coverage interrupted':'Morning camera outage · Review arrivals';
+      const description=document.createElement('div');
+      description.style.color='var(--text-primary)';
+      description.textContent=offline?health.offline.join(', ')+'. Check power, network and live feeds. Punches may be missing.':
+        'Entry coverage was incomplete today ('+health.window+' IST). Verify arrival times before payroll.';
+      banner.replaceChildren(title,description);
+      if (health.count) {
+        const link=document.createElement('a');
+        link.href='/logs#arrival-review';
+        link.style.cssText='color:inherit;font-weight:700;text-decoration:underline';
+        link.textContent='Review arrivals ('+health.count+')';
+        if (currentPage==='logs') link.onclick=e=>{
+          e.preventDefault();
+          document.getElementById('log-filter-status').value='arrival-review';
+          state.selectedRangeStart=state.selectedRangeEnd=null;
+          state.selectedFilterDate=new Date(Date.now()+330*60000).toISOString().slice(0,10);
+          loadAttendanceLogs();
+        };
+        banner.appendChild(link);
+      }
+    };
+    refreshCoverage();
+    setInterval(refreshCoverage,15000);
+  }
 
   // Sidebar active highlighting
   document.querySelectorAll('.nav-item').forEach(btn => btn.classList.remove('active'));
@@ -1520,6 +1575,7 @@ function isPresentAttendanceRow(row) {
 }
 
 function matchesAttendanceStatusFilter(row, statusFilter) {
+  if (statusFilter==='arrival-review') return !!row.arrivalReview;
   if (!statusFilter) return true;
   if (statusFilter === 'completed') {
     return isPresentAttendanceRow(row);
@@ -1761,6 +1817,24 @@ function renderAttendanceLogsTable(r) {
         </div>
       </td>
     `;
+    if (row.arrivalReview) {
+      const review=document.createElement('button');
+      review.className='btn btn-secondary';
+      review.style.cssText='display:block;margin-top:6px;color:var(--color-primary);border-color:currentColor;font-size:12px';
+      review.textContent='Review arrival';
+      review.title='Entry coverage gap · '+row.arrivalReview.window+' IST';
+      review.onclick=async()=>{
+        if (!confirm(row.employeeName+' · '+row.date+'\nEntry coverage gap '+row.arrivalReview.window+
+          ' IST.\nHave you verified the recorded arrival or absence? Mark reviewed to keep it unchanged. Cancel to edit attendance.')) return;
+        try {
+          const r=await fetch('/api/attendance/camera-review',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({date:row.date,employeeId:row.employeeId,version:row.arrivalReview.version})});
+          if (!r.ok) throw Error();
+        } catch { alert('Review not saved. Check that camera coverage has resumed and refresh the log.'); }
+        await loadAttendanceLogs();
+      };
+      tr.cells[2].appendChild(review);
+    }
     if (row.workAssignments?.length && !row.isManualOverride && row.status !== 'leave') showWorkday(tr.cells[4],row);
     tbody.appendChild(tr);
   });
@@ -5091,6 +5165,7 @@ function scrollToExceptions() {
 // DATA ANALYTICS GRAPHICS (CHART.JS)
 // ==========================================================================
 function initCharts() {
+  if (typeof Chart === 'undefined') return; // Keep monitoring usable without the chart CDN.
   const isLight = document.documentElement.classList.contains('light-theme');
   // Chart.js global theme settings overrides
   Chart.defaults.color = isLight ? '#71717a' : '#a1a1aa';

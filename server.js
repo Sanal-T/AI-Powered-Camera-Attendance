@@ -1733,6 +1733,7 @@ app.get('/api/cctv/runtime-state', (req, res) => {
     employees: (db.employees || []).filter(e => e && e.status !== 'inactive').map(e => ({ id: e.id, name: e.name, userId: e.userId })),
     hybridAttendance: true,
     phoneMatchDigits: 10,
+    arrivalMonitoring: true,
     attendanceStates: states
   });
 });
@@ -1749,10 +1750,26 @@ app.get('/api/punches/by-source', (req, res) => {
 });
 
 // Attendance Management
+const cameraHealth = require('./camera_health').monitor();
+app.get('/api/attendance/camera-health', (req,res) => {
+  res.set('Cache-Control','no-store');
+  res.json(cameraHealth.summary(database.getAttendanceForDate(getLocalDateString())));
+});
+app.post('/api/attendance/camera-review', (req,res) => {
+  const {date,employeeId,version}=req.body;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.sendStatus(400);
+  const row=database.getAttendanceForDate(date).find(a=>a.employeeId===employeeId);
+  if (!cameraHealth.confirm(row,version)) return res.status(409).json({error:'Coverage changed or is still interrupted. Refresh and check again.'});
+  res.json({success:true});
+});
 app.get('/api/attendance', (req, res) => {
   const { date, startDate, endDate, onlyTravel, source } = req.query;
   
   const filterBySource = (rows) => {
+    rows=rows.map(row=>{
+      const arrivalReview=cameraHealth.review(row);
+      return arrivalReview ? {...row,arrivalReview} : row;
+    });
     if (!source) return rows;
     const target = String(source).toLowerCase();
     return rows.filter(r => {
@@ -3347,17 +3364,17 @@ app.post('/api/unknown-detections/assign', async (req, res) => {
 // GET CCTV Cameras list
 app.get('/api/cctv', async (req, res) => {
   try {
-    const cameras = database.getCctvCameras();
+    const cameras = database.getCctvCameras().map(c=>({...c,running:false}));
     
     // Fetch running status from Python microservice
     try {
-      const statusResp = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/status`);
+      const statusResp = await fetch(`${FACE_RECOGNITION_SERVICE}/api/cctv/status`,{signal:AbortSignal.timeout(5000)});
       if (statusResp.ok) {
         const data = await statusResp.json();
         const activeCams = data.cameras || {};
         cameras.forEach(cam => {
           if (activeCams[cam.id]) {
-            cam.running = activeCams[cam.id].running;
+            cam.running = cameraHealth.healthy(activeCams[cam.id]);
           } else {
             cam.running = false;
           }
@@ -5239,7 +5256,7 @@ app.get('/api/export/excel', (req, res) => {
     
     // Apply Excel-like filters matching frontend live view
     if (status) {
-      list = list.filter(row => row.status.toLowerCase() === status.toLowerCase());
+      list = list.filter(row => status==='arrival-review' ? !!cameraHealth.review(row) : row.status.toLowerCase() === status.toLowerCase());
     }
     if (site) {
       list = list.filter(row => row.siteName.toLowerCase() === site.toLowerCase());
@@ -6773,6 +6790,7 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, () => {
+  cameraHealth.start(()=>database.getCctvCameras(), FACE_RECOGNITION_SERVICE);
   const backupPostgres = require('./backup_postgres');
   const runBackup = () => backupPostgres().catch(err => console.error('[PostgreSQL backup]', err.message));
   runBackup();

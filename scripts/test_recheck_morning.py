@@ -118,6 +118,19 @@ class MorningReviewTests(unittest.TestCase):
             review.yield_to_live()
             self.assertEqual(sleep.call_count, 2)
 
+    def test_all_gates_from_0630_to_0910(self):
+        with TemporaryDirectory() as folder, patch.object(recorder, "ARCHIVE", Path(folder)), \
+             patch.object(recorder, "datetime") as clock, patch.object(recorder, "record") as record:
+            for hour, minute in [(6,29),(9,10)]:
+                clock.now.return_value = datetime(2027,1,2,hour,minute,tzinfo=recorder.IST)
+                recorder.record_window()
+                record.assert_not_called()
+            clock.now.return_value = datetime(2027,1,2,6,30,tzinfo=recorder.IST)
+            recorder.record_window()
+            self.assertEqual(record.call_count,4)
+            end = datetime(2027,1,2,9,10,tzinfo=recorder.IST).timestamp()
+            self.assertTrue(all(call.args[2]==end for call in record.call_args_list))
+
     def test_evening_recorder_uses_only_exit_cameras(self):
         with TemporaryDirectory() as folder, patch.object(recorder, "ARCHIVE", Path(folder)), \
              patch.object(recorder, "EVENING_ARCHIVE", Path(folder)), \

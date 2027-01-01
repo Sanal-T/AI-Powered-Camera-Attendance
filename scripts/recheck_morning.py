@@ -325,8 +325,8 @@ def review(request):
     ids = [request["aliases"].get(k, "unmapped:"+k) for k in gallery]
     day = request["date"]
     evening = request.get("direction") == "exit"
-    start = datetime.fromisoformat(day+("T17:00:00" if evening else "T08:40:00")).replace(tzinfo=IST).timestamp()
-    duration = 5400 if evening else 1800
+    start = datetime.fromisoformat(day+("T17:00:00" if evening else "T06:30:00")).replace(tzinfo=IST).timestamp()
+    duration = 5400 if evening else 160 * 60
     period = "evening" if evening else "morning"
     role = "Exit" if evening else "Entry"
     reports = []

@@ -68,9 +68,9 @@ def prune(folder, now):
 
 def record_window(evening=False):
     now = datetime.now(IST)
-    start = now.replace(hour=17 if evening else 8, minute=0 if evening else 40,
+    start = now.replace(hour=17 if evening else 6, minute=0 if evening else 30,
                         second=0, microsecond=0)
-    end = start + timedelta(minutes=90 if evening else 30)
+    end = start + timedelta(minutes=90 if evening else 160)
     folder = EVENING_ARCHIVE if evening else ARCHIVE
     if not start <= now < end or (ARCHIVE / "paused.txt").exists():
         return
