@@ -211,8 +211,10 @@ class Database {
     }
     
     // Ensure processed_message_ids array exists in existing databases
-    if (!db.processed_message_ids) {
-      db.processed_message_ids = [];
+    const messageIds = [...new Set((db.processed_message_ids || []).map(phones.messageId).filter(Boolean))];
+    if (!db.processed_message_ids || db.processed_message_ids.length !== messageIds.length ||
+        db.processed_message_ids.some(id=>typeof id!=='string')) {
+      db.processed_message_ids = messageIds;
       this.writeAtomic(db);
     }
     
@@ -600,7 +602,8 @@ class Database {
     
     // Each unmatched worker in a team report needs an independent review.
     const duplicate = db.pending_messages.find(m => phones.same(m.sender, msg.sender) &&
-      (msg.reportKey ? m.reportKey === msg.reportKey : !m.reportKey && m.messageText === msg.messageText));
+      (msg.reportKey ? m.reportKey === msg.reportKey : !m.reportKey && m.messageText === msg.messageText &&
+        m.timestamp === msg.timestamp));
     if (duplicate) return duplicate;
     db.pending_messages.push(msg);
     this.writeAtomic(db);
@@ -619,15 +622,7 @@ class Database {
   }
 
   saveProcessedMessageId(id) {
-    const db = this.read();
-    if (!db.processed_message_ids) db.processed_message_ids = [];
-    if (!db.processed_message_ids.includes(id)) {
-      db.processed_message_ids.push(id);
-      if (db.processed_message_ids.length > 5000) {
-        db.processed_message_ids = db.processed_message_ids.slice(-3000);
-      }
-      this.writeAtomic(db);
-    }
+    this.saveProcessedMessageIds([id]);
   }
 
   saveProcessedMessageIds(ids) {
@@ -635,7 +630,7 @@ class Database {
     if (!db.processed_message_ids) db.processed_message_ids = [];
     const set = new Set(db.processed_message_ids);
     let updated = false;
-    for (const id of ids) {
+    for (const id of ids.map(phones.messageId).filter(Boolean)) {
       if (!set.has(id)) {
         db.processed_message_ids.push(id);
         set.add(id);
@@ -667,7 +662,8 @@ class Database {
       db.pending_messages = db.pending_messages.filter(pendingMsg => {
         const isMatch = matchedMessages.some(m => 
           m.id === pendingMsg.id || 
-          (phones.same(m.sender, pendingMsg.sender) && m.body === pendingMsg.messageText)
+          (!pendingMsg.reportKey && m.timestamp===pendingMsg.timestamp &&
+            phones.same(m.sender, pendingMsg.sender) && m.body === pendingMsg.messageText)
         );
         return !isMatch;
       });
@@ -860,7 +856,8 @@ class Database {
     const travelPaidRatio = settings.travelTimePaidRatio !== undefined ? Number(settings.travelTimePaidRatio) : 0.50;
     const travelPay = travelHours * travelPaidRatio * hourlyRate;
 
-    const forceHalfDay = record && record.status === 'half-day leave';
+    const forceHalfDay = record?.status === 'half-day leave' &&
+      (record.halfDayPeriod || record.isManualOverride || /^manual$/i.test(record.source || ''));
     if (totalHours >= F && !forceHalfDay) {
       // Full Day + Overtime metadata
       isFullDay = true;
@@ -1507,7 +1504,9 @@ class Database {
             const tMs = new Date(p.time).getTime();
             const pType = (p.type || 'in') + (record.workAssignments?.length ? ':' + p.source : '');
             const prevMs = lastMsByType[pType];
-            if (Number.isFinite(tMs) && prevMs !== undefined && Math.abs(tMs - prevMs) < PUNCH_DEDUPE_WINDOW_MS) {
+            // A verified exit followed by re-entry starts a new visit, even inside the window.
+            if (Number.isFinite(tMs) && prevMs !== undefined && uniquePunches.at(-1)?.type === p.type &&
+                Math.abs(tMs - prevMs) < PUNCH_DEDUPE_WINDOW_MS) {
               // Keep higher-priority source or newer metadata inside window
               const lastIdx = uniquePunches.findLastIndex ? uniquePunches.findLastIndex(x => (x.type || 'in') === (p.type || 'in') && (!record.workAssignments?.length || x.source === p.source)) : -1;
               if (lastIdx >= 0) {
@@ -1760,6 +1759,19 @@ class Database {
   recordSingleFromWhatsApp(parsedData, rawText, messageTimestamp = null) {
     let db = this.read();
     const leave = ['leave','half-day-leave'].includes(parsedData.extractedAction);
+    if (parsedData.reason === 'Work site not specified/recognized' &&
+        /^\s*\d{1,2}[:.]\d{2}\s*(?:am|pm)?\s*$/i.test(rawText) &&
+        phones.unique(parsedData.rawSender,db.employees,parsedData.senderJid)?.id === parsedData.matchedEmployeeId &&
+        parsedData.matchedEmployeeId && (parsedData.checkInTime || parsedData.checkOutTime)) {
+      parsedData.extractedSite = 'Site not specified';
+      parsedData.reason = '';
+      parsedData.isSuccess = true;
+    }
+    if (parsedData.isSuccess && !leave && messageTimestamp &&
+        [parsedData.checkInTime,parsedData.checkOutTime].some(t=>Date.parse(t)>Date.parse(parsedData.sentAt || messageTimestamp)+60000)) {
+      parsedData.isSuccess = false;
+      parsedData.reason = 'Punch is later than the message. Confirm work date and AM/PM.';
+    }
     if (leave && parsedData.isSuccess) {
       const date = parsedData.leaveDate || getLocalDateString(messageTimestamp || new Date());
       const previous = db.attendance.find(a=>a.employeeId===parsedData.matchedEmployeeId && a.date===date);
@@ -1821,9 +1833,9 @@ class Database {
     // Determine target attendance log date from the parsed timestamps (or fallback to today)
     let targetDateStr = todayStr;
     if (parsedData.checkInTime) {
-      targetDateStr = parsedData.checkInTime.split('T')[0];
+      targetDateStr = getLocalDateString(parsedData.checkInTime);
     } else if (parsedData.checkOutTime) {
-      targetDateStr = parsedData.checkOutTime.split('T')[0];
+      targetDateStr = getLocalDateString(parsedData.checkOutTime);
     }
 
     if (leave && parsedData.leaveDate) targetDateStr = parsedData.leaveDate;
@@ -1842,13 +1854,30 @@ class Database {
 
     // Robust Out-of-Order and Split-Message Merging logic
     const isStandardPunch = parsedData.extractedAction === 'in' || parsedData.extractedAction === 'out' || parsedData.extractedAction === 'completed';
-    if (existingLogIndex >= 0 && isStandardPunch) {
+    if (existingLogIndex >= 0 && parsedData.extractedAction === 'completed') {
+      const existing = db.attendance[existingLogIndex];
+      if ([['in',parsedData.checkInTime],['out',parsedData.checkOutTime]].every(([type,time])=>
+          existing.punches?.some(p=>p.source==='WhatsApp' && p.type===type && p.time===time && p.messageText===rawText)))
+        return existing;
+    }
+    if (existingLogIndex >= 0 && isStandardPunch && parsedData.extractedAction !== 'completed') {
       const existing = db.attendance[existingLogIndex];
       const incomingTimeStr = parsedData.checkInTime || parsedData.checkOutTime || getFallbackTimestamp();
+      if (existing.punches?.some(p=>p.source==='WhatsApp' && p.time===incomingTimeStr &&
+          p.messageText===rawText)) return existing;
       
       if (existing && existing.checkIn) {
         const existingCheckInTime = new Date(existing.checkIn).getTime();
         const incomingTime = new Date(incomingTimeStr).getTime();
+        // Late delivery can follow the nightly synthetic checkout. Merge the real OUT
+        // as a new punch so saveAttendance removes Auto and retains the CCTV history.
+        if (existing.autoCheckedOut && existing.punches?.some(p=>p.source==='Auto') &&
+            incomingTime-existingCheckInTime>=3*3600000 &&
+            (parsedData.extractedAction==='out' || /^\s*\d{1,2}[:.]\d{2}\s*(?:am|pm)?\s*$/i.test(rawText))) {
+          return this.saveAttendance({employeeId:employee.id,date:targetDateStr,siteName:site.name,
+            messageText:rawText,checkOut:incomingTimeStr,source:'WhatsApp',status:'completed',
+            punches:[{type:'out',time:incomingTimeStr,siteName:site.name,source:'WhatsApp',messageText:rawText}]});
+        }
         
         if (!existing.checkOut) {
           // Case 1: Existing check-in exists, check-out is null
@@ -1869,14 +1898,9 @@ class Database {
         } else {
           // Case 2: Existing check-in and check-out are both set
           const existingCheckOutTime = new Date(existing.checkOut).getTime();
-          if (incomingTime < existingCheckInTime) {
-            // New time is earlier than check-in -> update check-in
-            console.log(`[Database] Employee ${employee.name} already has full shift. Incoming time ${incomingTimeStr} is earlier than check-in. Updating check-in.`);
-            existing.checkIn = incomingTimeStr;
-            parsedData.extractedAction = 'out';
-            parsedData.checkOutTime = existing.checkOut;
-            parsedData.checkInTime = incomingTimeStr;
-          } else if (incomingTime > existingCheckOutTime) {
+          // New time is earlier than check-in -> update check-in
+          // Merge a separate IN below so existing camera punches keep their source.
+          if (incomingTime > existingCheckOutTime) {
             // New time is later than check-out -> update check-out
             console.log(`[Database] Employee ${employee.name} already has full shift. Incoming time ${incomingTimeStr} is later than check-out. Updating check-out.`);
             existing.checkOut = incomingTimeStr;

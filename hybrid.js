@@ -14,6 +14,22 @@ function candidates(name, employees) {
   if (!token) return [];
   const full = employees.filter(e => [e.name, ...(e.aliases || [])].some(n => key(n) === token));
   if (full.length) return full;
+  // Accept omitted trailing initials only after two complete name words.
+  const words = name.trim().toLowerCase().split(/\s+/);
+  if (words.length>=2 && words.every(w=>w.length>=2)) {
+    const matches = employees.filter(e=>{
+      const parts = e.name.toLowerCase().split(/\s+/);
+      return words.every((word,i)=>parts[i]===word) && parts.length>words.length &&
+        parts.slice(words.length).every(part=>/^[a-z]{1,2}\.?$/.test(part));
+    });
+    if (matches.length) return matches;
+  }
+  const role = name.trim().match(/^(.+?)\s+(driver|welder)$/i);
+  if (role) {
+    const spelling = s => key(s).replace(/^rathish$/, 'ratheesh');
+    return employees.filter(e => spelling(e.name.split(/\s+/)[0]) === spelling(role[1]) &&
+      new RegExp('\\b'+role[2]+'\\b','i').test(e.designation || ''));
+  }
   if (token.length < 3) return [];
   // Accept spelling variants only for full names, never by nearest edit distance.
   const spelling = n => key(n).replace(/^mohammad/, 'mohammed').replace(/dhsh/g, 'dsh');
@@ -35,14 +51,42 @@ function parseGroups(text, sender, timestamp, db) {
   const lines = text.split(/\r?\n/).map(s => s.replace(/[*\\]/g,'').trim()).filter(Boolean);
   const today = localDay(timestamp ? new Date(timestamp) : new Date());
   let date = today;
-  const header = lines[0]?.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})$/);
+  const reject = reason => ({isSuccess:false, isList:false, reason, rawSender:sender});
+  const labelled = lines.some(s=>/^work\s*time\b/i.test(s));
+  const datePattern = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})$/;
+  const dateIndex = labelled ? lines.findIndex(s=>datePattern.test(s)) : 0;
+  const header = lines[dateIndex]?.match(datePattern);
   if (header) {
-    lines.shift();
+    lines.splice(dateIndex,1);
     date = [header[3].padStart(4,'20'),header[2].padStart(2,'0'),header[1].padStart(2,'0')].join('-');
   }
   const range = /^\(?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:to|[-–—])\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\b(.*)$/i;
+  if (labelled) {
+    const site = lines.shift()?.replace(/^site\s*:\s*/i,'');
+    const workers = [], trips = [];
+    let work;
+    for (const line of lines) {
+      const label = line.match(/^(travel|work)\s*time\s*[:\-]?\s*(.*)$/i);
+      if (!label) {
+        workers.push(...line.split(',').map(s=>s.trim()).filter(Boolean));
+        continue;
+      }
+      const value = label[2].replace(/(\d)\.\s*(am|pm)\b/ig,'$1$2');
+      const m = value.match(range);
+      if (!m || m[7].trim()) return reject('Review work or travel times');
+      const start = clock(m[1],m[2],m[3]), end = clock(m[4],m[5],m[6]);
+      if (!(end > start)) return reject('Specify AM or PM for work and travel');
+      if (label[1].toLowerCase()==='travel') trips.push([start,end]);
+      else if (work) return reject('Multiple work shifts need review');
+      else work = {start,end,value};
+    }
+    if (!site || !workers.length || !work || /^(?:work|travel)\s*time\b/i.test(site))
+      return reject('Review site, work time and worker list');
+    if (trips.some(([a,b])=>a<work.end && b>work.start)) return reject('Travel overlaps work time');
+    const minutes = union(trips).reduce((sum,[a,b])=>sum+b-a,0);
+    lines.splice(0,lines.length,...workers,work.value,site+(minutes?' '+minutes/60+' hours travel':''));
+  }
   if (!lines.length || !lines.some((s,i) => i > 0 && range.test(s))) return null;
-  const reject = reason => ({isSuccess:false, isList:false, reason, rawSender:sender});
   const employees = db.getEmployees().filter(e => e.status === 'active');
   const sites = db.getSites();
   const items = [];
@@ -130,7 +174,7 @@ function applyWorkday(row, shift) {
   row.checkIn = iso(paid[0][0]);
   row.checkOut = iso(paid.at(-1)[1]);
   row.autoCheckedOut = false;
-  row.siteName = [...new Set([...gates.map(p=>p.siteName), ...jobs.map(j=>j.siteName)].filter(Boolean))].join(' / ');
+  row.siteName = [...new Set([...row.punches.map(p=>p.siteName), ...jobs.map(j=>j.siteName)].filter(Boolean))].join(' / ');
   row.travelHours = Math.max(row.priorTravelHours || 0, jobs.reduce((n,j)=>n+j.travelHours,0));
   row.status = 'completed';
 }
@@ -163,12 +207,18 @@ function postAssignment(db, item, text, timestamp, resolving = false) {
     });
   }
   if (!emp) return pending(item.reason || 'Select an active employee');
+  if (!resolving && Date.parse(item.checkOutTime)>Date.parse(item.sentAt || timestamp)+60000)
+    return pending('Shift ends after the message. Confirm the work date and AM/PM.');
   const records = data.attendance.filter(a=>a.employeeId === emp.id && a.date === date);
   if (records.length > 1) return pending('Multiple attendance records exist for this date. Review before posting.');
   const existing = records[0];
   if (existing?.isManualOverride || /^manual$/i.test(existing?.source || '') || existing?.status === 'leave' || existing?.status === 'half-day leave' && !existing.workAssignments)
     return pending('Existing manual attendance or leave requires review');
   const jobs = existing?.workAssignments || [];
+  if (!resolving && !jobs.length && existing?.punches?.some(p=>p.source==='WhatsApp' && p.type==='in' &&
+      p.siteName && key(p.siteName)!==key(item.extractedSite) && p.time<item.checkInTime) &&
+      (!existing.checkOut || existing.autoCheckedOut || existing.checkOut>item.checkInTime))
+    return pending('Existing WhatsApp attendance at another site overlaps this shift');
   const same = jobs.find(j=>j.start === item.checkInTime && j.end === item.checkOutTime &&
     key(j.reportedSite) === key(item.extractedSite));
   if (same && same.travelHours === item.travelHours) return existing;

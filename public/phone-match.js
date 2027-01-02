@@ -50,6 +50,11 @@ const whatsappPhones = (() => {
   function same(a,b) {
     return a === b || (!!key(a) && key(a) === key(b));
   }
-  return {key, lidOf, matches, unique, same, linkContact};
+  function messageId(value) {
+    if (typeof value === 'string') return value;
+    return [value?._serialized, value?.$1].find(v=>typeof v==='string' && v) ||
+      (value?._serialized && messageId(value._serialized)) || '';
+  }
+  return {key, lidOf, matches, unique, same, linkContact, messageId};
 })();
 if (typeof module !== 'undefined') module.exports = whatsappPhones;

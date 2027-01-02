@@ -190,7 +190,7 @@
         'Assign & save sender' : 'Save punch';
     };
     // A bare time can be a self-report. Never preselect a supervisor for a named worker.
-    const clock = String(item.messageText || '').trim().match(/^(\d{1,2}):([0-5]\d)\s*(am|pm)?$/i);
+    const clock = String(item.messageText || '').trim().match(/^(\d{1,2})[:.]([0-5]\d)\s*(am|pm)?$/i);
     if (!item.assignment && clock && sender.employee) {
       const hour = Number(clock[1]);
       const period = clock[3]?.toLowerCase();
