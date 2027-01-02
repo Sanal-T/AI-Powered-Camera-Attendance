@@ -145,6 +145,17 @@ class WhatsAppManager extends EventEmitter {
         console.warn("[Health Monitor] Client disconnected. Triggering immediate reboot...");
         this.initialize();
       }
+      if (this.status === 'ready' && this.recoveryChats?.length && !this.checkingMessages) {
+        this.checkingMessages = true;
+        (async () => {
+          for (const chat of this.recoveryChats) {
+            if (!(database.getSettings().whatsappGroupId || '').split(',').map(s=>s.trim()).includes(chat.id._serialized)) continue;
+            const recent = await chat.fetchMessages({limit:50});
+            await this.recoverMissedMessages(chat,recent.filter(m=>m.timestamp*1000 >= now-86400000));
+          }
+        })().catch(err=>console.warn('[Recovery Engine]',err.message))
+          .finally(()=>{this.checkingMessages=false});
+      }
     }, 120000); // 2 minutes
     
     // KEEPALIVE: Ping connection every 3 minutes to prevent idle timeout
@@ -488,6 +499,9 @@ class WhatsAppManager extends EventEmitter {
         console.error("Error in message_create event handler:", err);
       }
     });
+    this.client.on('message_revoke_everyone', (message,original) =>
+      this.processMessage(original || message,false,null,'revoked'));
+    this.client.on('message_edit', message => this.processMessage(message,false,null,'edited'));
   }
 
   saveLidMappingCache() {
@@ -572,7 +586,7 @@ class WhatsAppManager extends EventEmitter {
   }
 
   // Process individual WhatsApp message (both live and recovered history)
-  async processMessage(message, skipSlowLookup = false, preResolvedGroupInfo = null) {
+  async processMessage(message, skipSlowLookup = false, preResolvedGroupInfo = null, change = '') {
     this.lastMessageTime = Date.now(); // Update activity timestamp
     try {
       // Resolve the chat ID (accounting for outgoing messages from the client itself)
@@ -661,11 +675,28 @@ class WhatsAppManager extends EventEmitter {
         const hasEmptyBody = !message.body || message.body.trim().length === 0;
         const isSystem = message.isSystem || !message.author;
 
+        const msgId = phones.messageId(message.id);
+        if (!msgId) throw Error('Missing stable WhatsApp message ID');
+        if (message.type==='revoked') change='revoked';
+        if (change) {
+          const changeId = change+':'+msgId+(change==='edited'?':'+message.body:'');
+          const processed = database.getProcessedMessageIds();
+          if (processed.includes(changeId)) return;
+          if (processed.includes(msgId) || change==='edited') {
+            database.savePendingMessage({
+              sender:await this.resolveSenderPhone(message.author,message,true), senderJid:message.author,
+              timestamp:new Date(message.timestamp*1000).toISOString(), reportKey:changeId,
+              messageText:change==='edited'?message.body:'Deleted WhatsApp attendance message',
+              reason:'WhatsApp message '+change+'. Check existing punches before correcting attendance.'
+            });
+          }
+          database.saveProcessedMessageIds([msgId,changeId]);
+          return;
+        }
         if (isSystem || (hasEmptyBody && !isPhoto && !isLocation)) {
           return; // Skip system messages and empty messages
         }
 
-        const msgId = message.id._serialized;
         
         // De-duplicate check
         const processedIds = database.getProcessedMessageIds();
@@ -744,11 +775,13 @@ class WhatsAppManager extends EventEmitter {
           const parseResult = parser.parse(messageText, senderPhone, targetTimestampISO);
           if (parseResult && typeof parseResult === 'object') {
             parseResult.senderJid = rawSenderJid;
+            parseResult.sentAt = msgTimestampISO;
             parseResult.senderNameHint = senderNameHint;
             if (Array.isArray(parseResult.items)) {
               parseResult.items.forEach(item => {
                 if (item && typeof item === 'object') {
                   item.senderJid = rawSenderJid;
+                  item.sentAt = msgTimestampISO;
                   item.senderNameHint = senderNameHint;
                 }
               });
@@ -756,12 +789,23 @@ class WhatsAppManager extends EventEmitter {
           }
           
           // Store/update log in database
-          const loggedRecord = database.recordFromWhatsApp(parseResult, messageText, targetTimestampISO);
+          // Another live or recovery handler may have committed during contact lookup.
+          if (database.getProcessedMessageIds().includes(msgId)) return;
+          let loggedRecord;
+          database.startTransaction();
+          try {
+            loggedRecord = database.recordFromWhatsApp(parseResult, messageText, targetTimestampISO);
+            database.saveProcessedMessageId(msgId);
+            database.commitTransaction();
+          } catch (err) {
+            if (database.isBatching) database.rollbackTransaction();
+            throw err;
+          }
 
           // Optional reaction feedback when enabled in Settings (disabled by default to avoid group noise)
           try {
             const settings = database.getSettings();
-            if (settings && settings.whatsappAutoReact && typeof message.react === 'function') {
+            if (!skipSlowLookup && settings && settings.whatsappAutoReact && typeof message.react === 'function') {
               const isOk = parseResult && (parseResult.isSuccess || (Array.isArray(parseResult.items) && parseResult.items.every(i => i.isSuccess)));
               await message.react(isOk ? '✅' : '❓');
             }
@@ -782,7 +826,7 @@ class WhatsAppManager extends EventEmitter {
         }
 
         // Save ID as processed
-        database.saveProcessedMessageId(msgId);
+        if (isPhoto || isLocation) database.saveProcessedMessageId(msgId);
       }
     } catch (err) {
       console.error("Error processing incoming WhatsApp message:", err);
@@ -811,15 +855,19 @@ class WhatsAppManager extends EventEmitter {
       
       // Chronological sort (oldest to newest) to process check-ins and check-outs sequentially
       const sortedMessages = [...messages].sort((a, b) => a.timestamp - b.timestamp);
+      // An older prefix can fall off the bounded ID cache. Never repost it as new payroll.
+      const oldestKnown = sortedMessages.findIndex(m=>processedIds.includes(phones.messageId(m.id)));
+      const first = preFetchedMessages ? 0 : Math.max(0,oldestKnown);
 
       const groupInfo = { name: chat.name, id: chat.id._serialized };
 
       database.skipExcelSync = true;
-      database.startTransaction();
       try {
-        for (const msg of sortedMessages) {
-          const msgId = msg.id._serialized;
-          if (!processedIds.includes(msgId)) {
+        for (const msg of sortedMessages.slice(first)) {
+          if (msg.isSystem || msg.type==='gp2' || (!msg.body && !msg.hasMedia &&
+              msg.type!=='revoked' && msg.type!=='location')) continue;
+          const msgId = phones.messageId(msg.id);
+          if (!processedIds.includes(msgId) || (msg.type==='revoked' && !processedIds.includes('revoked:'+msgId))) {
             console.log(`[Recovery Engine] Found missed message from ${msg.author || msg.from} sent at ${new Date(msg.timestamp * 1000).toISOString()}: "${msg.body || ''}"`);
             // Process this message using the processor logic, skipping slow lookup during bulk operations
             await this.processMessage(msg, true, groupInfo);
@@ -827,7 +875,6 @@ class WhatsAppManager extends EventEmitter {
           }
         }
       } finally {
-        database.commitTransaction();
         database.skipExcelSync = false;
         if (database.pendingExcelSync) {
           database.pendingExcelSync = false;
@@ -1045,7 +1092,7 @@ class WhatsAppManager extends EventEmitter {
                 }
 
                 return msgs.map(m => ({
-                  id: { _serialized: m.id._serialized || m.id },
+                  id: { _serialized: m.id._serialized || m.id.$1 || m.id.toString() },
                   body: m.body,
                   timestamp: m.timestamp || m.t,
                   author: m.author?._serialized || m.author || chat.id._serialized || chat.id,
@@ -1134,6 +1181,7 @@ class WhatsAppManager extends EventEmitter {
       database.saveSettings({ ...settings, whatsappGroupId: uniqueIds.join(', ') });
     }
 
+    this.recoveryChats = resolvedGroups;
     // 3. Process each resolved group
     for (const group of resolvedGroups) {
       const gid = group.id._serialized;
@@ -1340,10 +1388,14 @@ class WhatsAppManager extends EventEmitter {
 
             const senderPhone = await this.resolveSenderPhone(rawSenderJid, msg, true);
 
-            if (phones.unique(senderPhone, employees, rawSenderJid)) {
-              msgIdsToClear.push(msg.id._serialized);
+            const timestamp = new Date(msg.timestamp*1000).toISOString();
+            if (msg.type==='chat' && phones.unique(senderPhone, employees, rawSenderJid) &&
+                database.getPendingMessages().some(p=>!p.reportKey && p.timestamp===timestamp &&
+                  p.messageText===msg.body && phones.same(p.sender,senderPhone))) {
+              msgIdsToClear.push(phones.messageId(msg.id));
               matchedMessages.push({
-                id: msg.id._serialized,
+                id: phones.messageId(msg.id),
+                timestamp,
                 sender: senderPhone,
                 body: msg.body || ''
               });
@@ -1359,7 +1411,8 @@ class WhatsAppManager extends EventEmitter {
           }
 
           // Chronologically recover all missed messages
-          await this.recoverMissedMessages(chat, messages);
+          await this.recoverMissedMessages(chat, messages.filter(m=>
+            m.timestamp*1000>=Date.now()-86400000 || msgIdsToClear.includes(phones.messageId(m.id))));
 
         } catch (err) {
           console.error(`[Refresh Engine] Failed to refresh group ${gid}:`, err.message);

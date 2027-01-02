@@ -29,13 +29,36 @@ function inspect(config, streams, now) {
 }
 
 function monitor(file = path.join(__dirname,'data','camera-coverage.json')) {
-  const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) :
-    {last:0, days:{}, reviewed:{}};
+  let state = {last:0, days:{}, reviewed:{}};
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file,'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        state = {
+          last: Number(parsed.last) || 0,
+          entryDown: Boolean(parsed.entryDown),
+          days: parsed.days && typeof parsed.days === 'object' ? parsed.days : {},
+          reviewed: parsed.reviewed && typeof parsed.reviewed === 'object' ? parsed.reviewed : {}
+        };
+      }
+    } catch (err) {
+      const backup = `${file}.corrupt-${Date.now()}`;
+      try { fs.copyFileSync(file, backup); } catch (_) {}
+      console.warn(`[Camera health] Corrupt ${file} (${err.message}); backed up to ${backup} and reset.`);
+    }
+  }
   let current = {offline:['Checking camera feeds']};
   let written = 0;
   function persist() {
-    fs.writeFileSync(file+'.tmp',JSON.stringify(state));
-    fs.renameSync(file+'.tmp',file);
+    const tmp = file+'.tmp';
+    const fd = fs.openSync(tmp,'w');
+    try {
+      fs.writeFileSync(fd,JSON.stringify(state),'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp,file);
     written = state.last;
   }
   function gap(start,end) {
